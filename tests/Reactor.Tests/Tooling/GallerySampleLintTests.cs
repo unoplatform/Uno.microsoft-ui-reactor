@@ -1,10 +1,14 @@
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 using Xunit;
 
@@ -12,7 +16,7 @@ namespace Microsoft.UI.Reactor.Tests.Tooling;
 
 /// <summary>
 /// Source lint for the ReactorGallery sample pages. The gallery is the reference app, so a
-/// card that silently renders nothing teaches the wrong pattern — and the six mistakes
+/// card that silently renders nothing teaches the wrong pattern — and the seven mistakes
 /// guarded here are all statically detectable and all shipped at least once:
 ///
 /// <list type="bullet">
@@ -32,6 +36,8 @@ namespace Microsoft.UI.Reactor.Tests.Tooling;
 /// <item>one <c>UseState</c> slot read by two <c>SampleCard</c>s, which makes the cards a
 /// single control mirrored twice — driving one silently retargets the other, and the reader
 /// copying either card out gets a snippet that never worked on its own.</item>
+/// <item>Private Use Area glyphs in text and button factory string content without
+/// <c>.FontFamily(...)</c> on their own chain, including displayed code snippets.</item>
 /// </list>
 ///
 /// Roslyn parses the page sources directly — no gallery build, no WinUI objects, so this
@@ -398,6 +404,418 @@ public sealed class GallerySampleLintTests
         Assert.True(inspectedShapeChains > 0,
             "no shape fluent chains were inspected — the lint would pass vacuously.");
         Assert.True(offenders.Count == 0, string.Join("\n", offenders));
+    }
+
+    // ── PUA text content needs an explicit font, in live code and snippets ───
+
+    [Fact]
+    public void PuaStringContent_HasFontFamily()
+    {
+        var prefix = GallerySources.ControlPagesDir() + global::System.IO.Path.DirectorySeparatorChar;
+        var scan = ScanPuaSources(GallerySources.AllSources(),
+            path => path.StartsWith(prefix, global::System.StringComparison.OrdinalIgnoreCase));
+
+        Assert.True(scan.LiveGlyphs > 0, "no live PUA content was inspected — the lint would pass vacuously.");
+        Assert.True(scan.SnippetGlyphs > 0, "no snippet PUA content was inspected — the lint would miss issue #1019.");
+        Assert.True(scan.Offenders.Count == 0, string.Join("\n", scan.Offenders));
+    }
+
+    static (int LiveGlyphs, int SnippetGlyphs, List<string> Offenders) ScanPuaSources(
+        IReadOnlyList<(string Path, SyntaxNode Root)> sources, Func<string, bool>? inspectPath = null)
+    {
+        var offenders = new List<string>();
+        var liveGlyphs = 0;
+        var snippetGlyphs = 0;
+        int Inspect(SyntaxNode sourceRoot, SemanticModel model, Func<InvocationExpressionSyntax, string> location)
+        {
+            var count = 0;
+            foreach (var (call, isTextBlock) in PuaContentCalls(sourceRoot, model))
+            {
+                count++;
+                if (!HasFontFamilyOnChain(call, isTextBlock, model))
+                    offenders.Add($"{location(call)}: {InvokedName(call)}(...) has PUA string content but no font set by " +
+                                  ".FontFamily(...) on its own chain (issue #1019).");
+            }
+            return count;
+        }
+
+        // Bind supporting files for constants and partial types. Only the selected
+        // pages produce diagnostics.
+        var compilation = PuaCompilation.Value.AddSyntaxTrees(sources.Select(source => source.Root.SyntaxTree));
+        foreach (var (path, root) in sources)
+        {
+            if (inspectPath is not null && !inspectPath(path)) continue;
+            var pageModel = compilation.GetSemanticModel(root.SyntaxTree);
+            liveGlyphs += Inspect(root, pageModel, call => Where(path, call));
+
+            foreach (var card in root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                         .Where(call => InvokedName(call) == "SampleCard"))
+            {
+                var args = card.ArgumentList.Arguments;
+                var snippet = args.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.Text == "sourceCode")?.Expression
+                              ?? (args.Count >= 3 && args[2].NameColon is null ? args[2].Expression : null);
+                if (snippet is null || pageModel.GetConstantValue(snippet, TestContext.Current.CancellationToken).Value is not string code)
+                    continue;
+
+                // A typed lambda binds statements at the original argument site,
+                // preserving the page's namespace, imports, types, and locals.
+                var marker = new SyntaxAnnotation();
+                var replacement = SyntaxFactory.ParseExpression("(global::System.Action)(() => {\n" + code + "\n})")
+                    .WithAdditionalAnnotations(marker);
+                var tree = root.SyntaxTree.WithRootAndOptions(root.ReplaceNode(snippet, replacement), root.SyntaxTree.Options);
+                var snippetRoot = tree.GetRoot(TestContext.Current.CancellationToken).GetAnnotatedNodes(marker).Single()
+                    .DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().First().Block!;
+                var snippetModel = compilation.ReplaceSyntaxTree(root.SyntaxTree, tree).GetSemanticModel(tree);
+                var bodyLine = snippetRoot.GetLocation().GetLineSpan().StartLinePosition.Line;
+                snippetGlyphs += Inspect(snippetRoot, snippetModel, call => $"{Where(path, snippet)} (snippet line " +
+                    $"{call.GetLocation().GetLineSpan().StartLinePosition.Line - bodyLine})");
+            }
+        }
+
+        return (liveGlyphs, snippetGlyphs, offenders);
+    }
+
+    static readonly Lazy<CSharpCompilation> PuaCompilation = new(CreatePuaCompilation);
+
+    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000", Justification = "Test-only: reads the core library's on-disk Location for Roslyn constant binding. This metadata-based source lint runs in the non-single-file JIT test host, like the source-generator tests.")]
+    static CSharpCompilation CreatePuaCompilation() => CSharpCompilation.Create(
+        "GalleryPuaLint",
+        references: [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+        options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+    static IEnumerable<(InvocationExpressionSyntax Call, bool IsTextBlock)> PuaContentCalls(SyntaxNode root, SemanticModel model)
+    {
+        foreach (var call in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            // Gallery code uses static imports or Factories.Name(...). A fluent
+            // modifier with the same name, such as .Caption(...), is not a factory.
+            var name = call.Expression switch
+            {
+                IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+                MemberAccessExpressionSyntax member when RightmostName(member.Expression) == "Factories"
+                    => member.Name.Identifier.ValueText,
+                _ => null,
+            };
+            // String overloads in Dsl.cs and Factories.NamedStyles.cs.
+            (string? contentName, bool isTextBlock) = name switch
+            {
+                "TextBlock" or "Heading" or "SubHeading" or "Caption" or
+                "Title" or "Subtitle" or "Body" or "BodyStrong" or "BodyLarge" or "TitleLarge" or "Display" => ("content", true),
+                "HyperlinkButton" => ("content", false),
+                "Button" or "ToggleButton" or "RepeatButton" or "ThreeStateToggleButton" or
+                "DropDownButton" or "SplitButton" or "ToggleSplitButton" or "RadioButton" => ("label", false),
+                _ => (null, false),
+            };
+            if (contentName is null) continue;
+
+            var args = call.ArgumentList.Arguments;
+            var content = args.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.Text == contentName)?.Expression
+                          ?? (args.Count > 0 && args[0].NameColon is null ? args[0].Expression : null);
+            if (content is not null && HasPuaContent(content, model)) yield return (call, isTextBlock);
+        }
+    }
+
+    // Only follow expressions that contribute text to the content value: a glyph in a
+    // callback, a conditional's test, or Icon(FontIcon(...)) is not raw text content.
+    // Roslyn resolves const references using actual lexical scope, including shadowing.
+    // Runtime variables / helper return values still require data flow and are outside this lint.
+    static bool HasPuaContent(ExpressionSyntax expression, SemanticModel model)
+    {
+        var constant = model.GetConstantValue(expression, TestContext.Current.CancellationToken);
+        if (constant.HasValue)
+        {
+            return constant.Value switch
+            {
+                string text => ContainsPua(text),
+                char glyph => ContainsPua(glyph.ToString()),
+                _ => false,
+            };
+        }
+
+        return expression switch
+        {
+            ParenthesizedExpressionSyntax paren => HasPuaContent(paren.Expression, model),
+            CastExpressionSyntax cast => HasPuaContent(cast.Expression, model),
+            ConditionalExpressionSyntax conditional => ConstantValue(conditional.Condition, model).Value switch
+            {
+                true => HasPuaContent(conditional.WhenTrue, model),
+                false => HasPuaContent(conditional.WhenFalse, model),
+                _ => HasPuaContent(conditional.WhenTrue, model) || HasPuaContent(conditional.WhenFalse, model),
+            },
+            BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.AddExpression)
+                => HasPuaContent(binary.Left, model) || HasPuaContent(binary.Right, model),
+            BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.CoalesceExpression)
+                => HasPuaContent(binary.Left, model) ||
+                   (ConstantValue(binary.Left, model).Value is null && HasPuaContent(binary.Right, model)),
+            SwitchExpressionSyntax choice => ReachableSwitchValues(choice, model).Any(value => HasPuaContent(value, model)),
+            InterpolatedStringExpressionSyntax interpolated => interpolated.Contents.Any(part => part switch
+            {
+                InterpolatedStringTextSyntax text => ContainsPua(text.TextToken.ValueText),
+                InterpolationSyntax interpolation => HasPuaContent(interpolation.Expression, model),
+                _ => false,
+            }),
+            _ => false,
+        };
+    }
+
+    static bool ContainsPua(string text) =>
+        text.EnumerateRunes().Any(rune => Rune.GetUnicodeCategory(rune) == UnicodeCategory.PrivateUse);
+
+    static IEnumerable<ExpressionSyntax> ReachableSwitchValues(SwitchExpressionSyntax expression, SemanticModel model)
+    {
+        var input = ConstantValue(expression.GoverningExpression, model);
+        foreach (var arm in expression.Arms)
+        {
+            bool? guard = arm.WhenClause is null ? true : ConstantValue(arm.WhenClause.Condition, model).Value as bool?;
+            if (guard == false) continue;
+
+            var matches = arm.Pattern switch
+            {
+                DiscardPatternSyntax or VarPatternSyntax => true,
+                ConstantPatternSyntax constant when input.HasValue => MatchesConstantPattern(constant, input.Value, model),
+                _ => null, // Keep possible arms when a pattern cannot be decided here.
+            };
+            if (matches == false) continue;
+            yield return arm.Expression;
+            if (matches == true && guard == true) yield break;
+        }
+    }
+
+    static bool? MatchesConstantPattern(ConstantPatternSyntax pattern, object? input, SemanticModel model)
+    {
+        // If Roslyn bound the pattern, use its converted value. In an incomplete
+        // snippet, only compare unconverted literals of matching types.
+        var value = model.GetOperation(pattern, TestContext.Current.CancellationToken) is
+            IConstantPatternOperation { Value.ConstantValue: { HasValue: true } converted }
+            ? converted
+            : ConstantValue(pattern.Expression, model);
+        if (!value.HasValue || (input is not null && value.Value is not null && input.GetType() != value.Value.GetType()))
+            return null;
+        return Equals(input, value.Value);
+    }
+
+    static Microsoft.CodeAnalysis.Optional<object?> ConstantValue(ExpressionSyntax expression, SemanticModel model) => expression switch
+    {
+        LiteralExpressionSyntax literal when literal.IsKind(SyntaxKind.NullLiteralExpression) => new Microsoft.CodeAnalysis.Optional<object?>(null),
+        LiteralExpressionSyntax literal when !literal.IsKind(SyntaxKind.DefaultLiteralExpression) => new Microsoft.CodeAnalysis.Optional<object?>(literal.Token.Value),
+        ParenthesizedExpressionSyntax paren => ConstantValue(paren.Expression, model),
+        _ => model.GetConstantValue(expression, TestContext.Current.CancellationToken),
+    };
+
+    static bool HasFontFamilyOnChain(InvocationExpressionSyntax call, bool isTextBlockReceiver, SemanticModel model)
+    {
+        var textBlockFont = false;
+        var modifierFont = false;
+        ExpressionSyntax current = call;
+        while (true)
+        {
+            // Only follow the receiver chain. Fonts on siblings or in arguments
+            // (including callbacks) do not apply to this element.
+            var receiver = AscendTypePreserving(current);
+            if (isTextBlockReceiver && !ReferenceEquals(receiver, current) && HasElementResultType(receiver, model))
+                isTextBlockReceiver = false;
+            current = receiver;
+            switch (current.Parent)
+            {
+                case MemberAccessExpressionSyntax { Parent: InvocationExpressionSyntax invocation } member
+                    when ReferenceEquals(member.Expression, current) && ReferenceEquals(invocation.Expression, member):
+                    if (member.Name.Identifier.ValueText == "FontFamily" && invocation.ArgumentList.Arguments.Count == 1)
+                    {
+                        var hasFont = !IsNullOrDefault(invocation.ArgumentList.Arguments[0].Expression, model);
+                        // The TextBlock overload replaces the font. The generic modifier keeps it on null.
+                        if (isTextBlockReceiver && member.Name is IdentifierNameSyntax)
+                            textBlockFont = hasFont;
+                        else
+                            modifierFont |= hasFont;
+                    }
+                    current = invocation;
+                    break;
+                case WithExpressionSyntax with when ReferenceEquals(with.Expression, current):
+                    current = with;
+                    break;
+                case PostfixUnaryExpressionSyntax suppress when suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                    current = suppress;
+                    break;
+                case CastExpressionSyntax cast when ReferenceEquals(cast.Expression, current):
+                    isTextBlockReceiver = RightmostName(cast.Type) == "TextBlockElement";
+                    current = cast;
+                    break;
+                default:
+                    return textBlockFont || modifierFont;
+            }
+        }
+    }
+
+    // A branch typed as Element widens the shared receiver to the base type.
+    static bool HasElementResultType(ExpressionSyntax expression, SemanticModel model) => expression switch
+    {
+        ParenthesizedExpressionSyntax paren => HasElementResultType(paren.Expression, model),
+        CastExpressionSyntax cast => RightmostName(cast.Type) == "Element",
+        ConditionalExpressionSyntax conditional
+            => HasElementResultType(conditional.WhenTrue, model) || HasElementResultType(conditional.WhenFalse, model),
+        BinaryExpressionSyntax coalesce when coalesce.IsKind(SyntaxKind.CoalesceExpression)
+            => HasElementResultType(coalesce.Left, model) || HasElementResultType(coalesce.Right, model),
+        SwitchExpressionSyntax choice => choice.Arms.Any(arm => HasElementResultType(arm.Expression, model)),
+        _ => model.GetTypeInfo(expression, TestContext.Current.CancellationToken).Type?.Name == "Element",
+    };
+
+    static bool IsNullOrDefault(ExpressionSyntax expression, SemanticModel model) => expression switch
+    {
+        ParenthesizedExpressionSyntax paren => IsNullOrDefault(paren.Expression, model),
+        CastExpressionSyntax cast => IsNullOrDefault(cast.Expression, model),
+        PostfixUnaryExpressionSyntax suppress when suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression)
+            => IsNullOrDefault(suppress.Operand, model),
+        ConditionalExpressionSyntax conditional when ConstantValue(conditional.Condition, model).Value is bool condition
+            => IsNullOrDefault(condition ? conditional.WhenTrue : conditional.WhenFalse, model),
+        DefaultExpressionSyntax => true,
+        _ => expression.IsKind(SyntaxKind.NullLiteralExpression) || expression.IsKind(SyntaxKind.DefaultLiteralExpression),
+    };
+
+    [Theory]
+    [InlineData("""TextBlock("\uE930")""", 1)]
+    [InlineData("""TextBlock("")""", 1)]
+    [InlineData("""Button("\uE713", () => {})""", 1)]
+    [InlineData("""Button(onClick: () => {}, label: "\uE713")""", 1)]
+    [InlineData("""Factories.TextBlock(content: "\uE930")""", 1)]
+    [InlineData("""Body("\uE930")""", 1)]
+    [InlineData("""BodyStrong(content: "\uE930")""", 1)]
+    [InlineData("""BodyLarge("\uE930")""", 1)]
+    [InlineData("""Caption("\uE930")""", 1)]
+    [InlineData("""Heading("\uE930")""", 1)]
+    [InlineData("""SubHeading("\uE930")""", 1)]
+    [InlineData("""Title("\uE930")""", 1)]
+    [InlineData("""TitleLarge("\uE930")""", 1)]
+    [InlineData("""Subtitle("\uE930")""", 1)]
+    [InlineData("""Display("\uE930")""", 1)]
+    [InlineData("""ToggleButton(isChecked: true, label: "\uE930")""", 1)]
+    [InlineData("""RepeatButton("\uE930")""", 1)]
+    [InlineData("""Factories.HyperlinkButton(content: "\uE930")""", 1)]
+    [InlineData("""ThreeStateToggleButton("\uE930")""", 1)]
+    [InlineData("""DropDownButton("\uE930")""", 1)]
+    [InlineData("""SplitButton("\uE930")""", 1)]
+    [InlineData("""ToggleSplitButton("\uE930")""", 1)]
+    [InlineData("""RadioButton("\uE930")""", 1)]
+    [InlineData("""Body("\uE930").Margin(4).FontFamily(IconFont)""", 0)]
+    [InlineData("""RepeatButton(Icon(FontIcon("\uE930")))""", 0)]
+    [InlineData("""RatingControl().Caption("\uE930")""", 0)]
+    [InlineData("""TitleBar("Example").Subtitle("\uE930")""", 0)]
+    [InlineData("""TextBlock(flag ? "\uE930" : "OK")""", 1)]
+    [InlineData("""TextBlock(false ? "\uE930" : value)""", 0)]
+    [InlineData("""TextBlock(true ? value : "\uE930")""", 0)]
+    [InlineData("""TextBlock(true ? "\uE930" : value)""", 1)]
+    [InlineData("""TextBlock("OK " + "\uE930")""", 1)]
+    [InlineData("""TextBlock(value ?? "\uE930")""", 1)]
+    [InlineData("""TextBlock("OK" ?? "\uE930")""", 0)]
+    [InlineData("""TextBlock(null ?? "\uE930")""", 1)]
+    [InlineData("""TextBlock($"\uE930 {value}")""", 1)]
+    [InlineData("""TextBlock($"Icon {"\uE930"}")""", 1)]
+    [InlineData("""TextBlock(value switch { true => "\uE930", _ => "OK" })""", 1)]
+    [InlineData("""TextBlock(true switch { true => "OK", _ => "\uE930" })""", 0)]
+    [InlineData("""TextBlock(1L switch { 1 => value, _ => "\uE930" })""", 0)]
+    [InlineData("""TextBlock(false switch { true => "\uE930", _ => value })""", 0)]
+    [InlineData("""TextBlock(false switch { true => "OK", _ => "\uE930" })""", 1)]
+    [InlineData("""TextBlock(true switch { true when flag => value, _ => "\uE930" })""", 1)]
+    [InlineData("""TextBlock(true switch { true when false => "\uE930", _ => value })""", 0)]
+    [InlineData("""TextBlock(@"\uE930")""", 0)] // A verbatim backslash-u is ordinary text.
+    [InlineData("""TextBlock("⚙")""", 0)]
+    [InlineData("""TextBlock("\uDFFF\uF900\U000FFFFE\U0010FFFE")""", 0)]
+    [InlineData("""TextBlock("\uE000")""", 1)]
+    [InlineData("""TextBlock("\uF8FF")""", 1)]
+    [InlineData("""TextBlock("\U000F0000")""", 1)]
+    [InlineData("""TextBlock("\U000FFFFD")""", 1)]
+    [InlineData("""TextBlock("\U00100000")""", 1)]
+    [InlineData("""TextBlock("\U0010FFFD")""", 1)]
+    [InlineData("""TextBlock("\uE930").FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets")""", 0)]
+    [InlineData("""TextBlock("\uE930").FontFamily((FontFamily)null!)""", 1)]
+    [InlineData("""TextBlock("\uE930").FontFamily("Segoe Fluent Icons").FontFamily((FontFamily)null!)""", 1)]
+    [InlineData("""Button("\uE930").FontFamily("Segoe Fluent Icons").FontFamily((FontFamily)null!)""", 0)]
+    [InlineData("""TextBlock("\uE930").FontFamily(true ? (FontFamily)null! : new FontFamily("Segoe Fluent Icons"))""", 1)]
+    [InlineData("""TextBlock("\uE930").FontFamily(false ? (FontFamily)null! : new FontFamily("Segoe Fluent Icons"))""", 0)]
+    [InlineData("TextBlock(\"\\uE930\")\n.Margin(4)\n.Foreground(Theme.Accent)\n.FontFamily(IconFont)", 0)]
+    [InlineData("""(TextBlock("\uE930") with { Key = "icon" }).Margin(4).FontFamily(IconFont)""", 0)]
+    [InlineData("""Button(Icon(FontIcon("\uE713")), () => {})""", 0)]
+    [InlineData("""TextBlock(value == "\uE930" ? "Yes" : "No")""", 0)]
+    [InlineData("""Button("OK", () => Log("\uE930"))""", 0)]
+    [InlineData("""HStack(TextBlock("\uE930"), TextBlock("OK").FontFamily(IconFont))""", 1)]
+    [InlineData("""TextBlock("\uE930").ToolTip(TextBlock("OK").FontFamily(IconFont))""", 1)]
+    [InlineData("""TextBlock("\uE930").Set(x => Other().FontFamily(IconFont))""", 1)]
+    public void PuaFontRule_RecognisesContent_AndScopesFontToItsChain(string expression, int expected)
+    {
+        var scan = ScanPuaTestSources($"class C {{ void M() {{ var x = {expression}; }} }}");
+        Assert.Equal(expected, scan.Offenders.Count);
+    }
+
+    const string NamespacedPuaGlyph = """namespace N; static class Icons { public const string Glyph = "\uE930"; }""";
+
+    [Theory]
+    [InlineData("snippet parentheses", """class P { object R() => SampleCard("Card", TextBlock("OK"), (@"TextBlock(""\uE930"")")); }""", 0, 1, 1)]
+    [InlineData("snippet concatenation", """class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(""\uE930"")" + ".Margin(4)"); }""", 0, 1, 1)]
+    [InlineData("snippet constant", """class P { const string Code = @"TextBlock(""\uE930"")"; object R() => SampleCard(sourceCode: Code, title: "Card", sample: TextBlock("OK")); }""", 0, 1, 1)]
+    [InlineData("safe composed snippet", """class P { object R() => SampleCard("Card", TextBlock("OK"), (@"TextBlock(""\uE930"")" + ".FontFamily(IconFont)")); }""", 0, 1, 0)]
+    [InlineData("const inside snippet", """class P { object R() => SampleCard("Card", TextBlock("OK"), @"const string Glyph = ""\uE930""; TextBlock(Glyph);"); }""", 0, 1, 1)]
+    [InlineData("runtime snippet", """class P { object R(string code) => SampleCard("Card", TextBlock("OK"), code); }""", 0, 0, 0)]
+    [InlineData("named style in snippet", """class P { object R() => SampleCard("Card", TextBlock("OK"), @"Body(""\uE930"")"); }""", 0, 1, 1)]
+    [InlineData("untaken glyph in snippet", """class P { object R(string value) => SampleCard("Card", TextBlock("OK"), @"TextBlock(false ? ""\uE930"" : value)"); }""", 0, 0, 0)]
+    [InlineData("constant condition selects the text", """class P { object R(string value) { const bool ShowIcon = false; return TextBlock(ShowIcon ? "\uE930" : value); } }""", 0, 0, 0)]
+    [InlineData("field constant", """class P { const string Glyph = "\uE930"; object R() => TextBlock(Glyph); }""", 1, 0, 1)]
+    [InlineData("local constant", """class P { object R() { const string Glyph = "\uE930"; return TextBlock(Glyph); } }""", 1, 0, 1)]
+    [InlineData("qualified constant chain", """class Icons { public const string Glyph = Mail; const string Mail = "\uE930"; } class P { object R() => TextBlock(Icons.Glyph); }""", 1, 0, 1)]
+    [InlineData("enclosing local constant", """class P { object R() { const string Glyph = "\uE930"; { return TextBlock(Glyph); } } }""", 1, 0, 1)]
+    [InlineData("safe constant font", """class P { const string Glyph = "\uE930"; object R() => TextBlock(Glyph).FontFamily(IconFont); }""", 1, 0, 0)]
+    [InlineData("parameter shadows field", """class P { const string Glyph = "\uE930"; object R(string Glyph) => TextBlock(Glyph); }""", 0, 0, 0)]
+    [InlineData("local shadows field", """class P { const string Glyph = "\uE930"; object R() { const string Glyph = "OK"; return TextBlock(Glyph); } }""", 0, 0, 0)]
+    [InlineData("runtime local shadows field", """class P { const string Glyph = "\uE930"; object R(string value) { var Glyph = value; return TextBlock(Glyph); } }""", 0, 0, 0)]
+    [InlineData("sibling constant is invisible", """class P { const string Glyph = "OK"; object R() { { const string Glyph = "\uE930"; } return TextBlock(Glyph); } }""", 0, 0, 0)]
+    [InlineData("lambda parameter shadows field", """class P { const string Glyph = "\uE930"; System.Func<string, object> R() => Glyph => TextBlock(Glyph); }""", 0, 0, 0)]
+    [InlineData("conditional shared font", """class P { object R(bool flag) => (flag ? TextBlock("\uE930") : TextBlock("OK")).FontFamily(IconFont); }""", 1, 0, 0)]
+    [InlineData("conditional Element receiver keeps its font on null", """class P { object R(bool flag) => (flag ? TextBlock("\uE930").FontFamily("Segoe Fluent Icons") : (Element)Button("OK")).FontFamily((FontFamily)null!); }""", 1, 0, 0)]
+    [InlineData("coalesce shared font", """class P { object R() => (Other() ?? TextBlock("\uE930")).FontFamily(IconFont); }""", 1, 0, 0)]
+    [InlineData("switch shared font", """class P { object R(bool flag) => (flag switch { true => TextBlock("\uE930"), _ => TextBlock("OK") }).FontFamily(IconFont); }""", 1, 0, 0)]
+    [InlineData("conditional sibling font", """class P { object R(bool flag) => flag ? TextBlock("\uE930") : TextBlock("OK").FontFamily(IconFont); }""", 1, 0, 1)]
+    [InlineData("condition is not a result", """class P { object R() => (Check(TextBlock("\uE930")) ? TextBlock("Yes") : TextBlock("No")).FontFamily(IconFont); }""", 1, 0, 1)]
+    // Supporting files and partial types.
+    [InlineData("external glyph", """namespace N; class P { object R() => TextBlock(Icons.Glyph); }""", 1, 0, 1, NamespacedPuaGlyph)]
+    [InlineData("partial glyph", """partial class P { object R() => TextBlock(Glyph); }""", 1, 0, 1, """partial class P { const string Glyph = "\uE930"; }""")]
+    [InlineData("external constant chain", """class P { const string Glyph = Icons.Glyph; object R() => TextBlock(Glyph); }""", 1, 0, 1, """static class Icons { public const string Glyph = "\uE930"; }""")]
+    [InlineData("external snippet", """class P { object R() => SampleCard("Card", TextBlock("OK"), Snippets.Code); }""", 0, 1, 1, """static class Snippets { public const string Code = @"TextBlock(""\uE930"")"; }""")]
+    [InlineData("partial snippet", """partial class P { object R() => SampleCard("Card", TextBlock("OK"), Code); }""", 0, 1, 1, """partial class P { const string Code = @"TextBlock(""\uE930"")"; }""")]
+    [InlineData("ordinary external constant", """class P { object R() => TextBlock(Icons.Glyph); }""", 0, 0, 0, """static class Icons { public const string Glyph = "OK"; }""")]
+    [InlineData("partial field is shadowed", """partial class P { object R(string Glyph) => TextBlock(Glyph); }""", 0, 0, 0, """partial class P { const string Glyph = "\uE930"; }""")]
+    [InlineData("partial field is locally shadowed", """partial class P { object R() { const string Glyph = "OK"; return TextBlock(Glyph); } }""", 0, 0, 0, """partial class P { const string Glyph = "\uE930"; }""")]
+    [InlineData("external glyph has font", """class P { object R() => TextBlock(Icons.Glyph).FontFamily(IconFont); }""", 1, 0, 0, """static class Icons { public const string Glyph = "\uE930"; }""")]
+    // The snippet binds in the enclosing page's scope.
+    [InlineData("namespace context", """namespace N; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Icons.Glyph)"); }""", 0, 1, 1, NamespacedPuaGlyph)]
+    [InlineData("using context", """using N; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Icons.Glyph)"); }""", 0, 1, 1, NamespacedPuaGlyph)]
+    [InlineData("alias context", """using Glyphs = N.Icons; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyphs.Glyph)"); }""", 0, 1, 1, NamespacedPuaGlyph)]
+    [InlineData("static using context", """using static N.Icons; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); }""", 0, 1, 1, NamespacedPuaGlyph)]
+    [InlineData("private field context", """class P { const string Glyph = "\uE930"; object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); }""", 0, 1, 1)]
+    [InlineData("partial type context", """namespace N; partial class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); }""", 0, 1, 1, """namespace N; partial class P { const string Glyph = "\uE930"; }""")]
+    [InlineData("enclosing type context", """class Outer { const string Glyph = "\uE930"; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); } }""", 0, 1, 1)]
+    [InlineData("local constant context", """class P { object R() { const string Glyph = "\uE930"; return SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); } }""", 0, 1, 1)]
+    [InlineData("snippet local shadows field", """class P { const string Glyph = "\uE930"; object R() => SampleCard("Card", TextBlock("OK"), @"const string Glyph = ""OK""; TextBlock(Glyph);"); }""", 0, 0, 0)]
+    [InlineData("page parameter shadows field", """class P { const string Glyph = "\uE930"; object R(string Glyph) => SampleCard("Card", TextBlock("OK"), @"TextBlock(Glyph)"); }""", 0, 0, 0)]
+    [InlineData("snippet parameter shadows field", """class P { const string Glyph = "\uE930"; object R() => SampleCard("Card", TextBlock("OK"), @"System.Func<string, object> f = Glyph => TextBlock(Glyph);"); }""", 0, 0, 0)]
+    [InlineData("contextual glyph has font", """namespace N; class P { object R() => SampleCard("Card", TextBlock("OK"), @"TextBlock(Icons.Glyph).FontFamily(IconFont)"); }""", 0, 1, 0, NamespacedPuaGlyph)]
+    public void PuaFontRule_UsesPageAndSnippetContext(string scenario, string page, int live, int snippets, int offenders,
+        string? supportingSource = null)
+    {
+        var scan = ScanPuaTestSources(page, supportingSource);
+        Assert.True((live, snippets, offenders) == (scan.LiveGlyphs, scan.SnippetGlyphs, scan.Offenders.Count),
+            $"{scenario}: expected {(live, snippets, offenders)}, got {(scan.LiveGlyphs, scan.SnippetGlyphs, scan.Offenders.Count)}");
+    }
+
+    static (int LiveGlyphs, int SnippetGlyphs, List<string> Offenders) ScanPuaTestSources(string page, string? supportingSource = null)
+    {
+        var sources = supportingSource is null ? new[] { page } : new[] { supportingSource, page };
+        var repoRoot = GallerySources.RepoRoot();
+        var cancellationToken = TestContext.Current.CancellationToken;
+        return ScanPuaSources(sources.Select((source, index) =>
+        {
+            var path = global::System.IO.Path.Join(repoRoot, $"PuaTestSource{index}.cs");
+            var tree = CSharpSyntaxTree.ParseText(source, path: path, cancellationToken: cancellationToken);
+            Assert.Empty(tree.GetDiagnostics(cancellationToken));
+            return (path, tree.GetRoot(cancellationToken));
+        }).ToArray());
     }
 
     // ── AnimatedIcon must actually be driven ─────────────────────────────────
@@ -1208,39 +1626,80 @@ public sealed class GallerySampleLintTests
 
     // ── sibling SampleCards do not share one UseState slot ──────────────────
 
-    /// <summary>
-    /// The names bound by one <c>UseState</c> call. Deconstruction — the form every gallery page
-    /// uses — parses as an assignment whose left side is a declaration expression, not as a local
-    /// declaration, so both shapes have to be matched separately.
-    /// </summary>
-    static IEnumerable<List<string>> StateSlots(SyntaxNode root)
+    // Match the SDK imports even though each page is parsed without its generated GlobalUsings
+    // tree. Reactor imports also give standalone component fragments the real hook definitions.
+    const string BindingGlobalUsings = """
+        // Default implicit imports from Microsoft.NET.Sdk.
+        global using System;
+        global using System.Collections.Generic;
+        global using System.IO;
+        global using System.Linq;
+        global using System.Net.Http;
+        global using System.Threading;
+        global using System.Threading.Tasks;
+
+        // Additional imports for standalone Reactor component binding.
+        global using Microsoft.UI.Reactor;
+        global using Microsoft.UI.Reactor.Core;
+        global using static Microsoft.UI.Reactor.Factories;
+        """;
+
+    static readonly Lazy<CSharpCompilation> BindingCompilation = new(CreateBindingCompilation);
+    static readonly ConditionalWeakTable<SyntaxTree, SemanticModel> BindingModels = new();
+
+    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000", Justification = "Test-only: reads runtime, Windows projection and Reactor assembly locations for Roslyn metadata binding. This source lint runs in the non-single-file JIT test host.")]
+    static CSharpCompilation CreateBindingCompilation()
     {
+        var runtime = global::System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
+        return PuaCompilation.Value.WithAssemblyName("GalleryBindingLint")
+            .AddReferences(
+                MetadataReference.CreateFromFile(typeof(global::System.Uri).Assembly.Location),
+                MetadataReference.CreateFromFile(global::System.IO.Path.Join(runtime, "System.Runtime.dll")),
+                MetadataReference.CreateFromFile(global::System.IO.Path.Join(runtime, "System.Collections.dll")),
+                MetadataReference.CreateFromFile(typeof(global::System.Linq.Enumerable).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::System.Net.Http.HttpClient).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::Microsoft.UI.Xaml.DependencyObject).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::Windows.UI.Color).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::WinRT.WindowsRuntimeTypeAttribute).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::Microsoft.Windows.Storage.Pickers.PickerLocationId).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(global::Microsoft.UI.Reactor.Core.Component).Assembly.Location))
+            .AddSyntaxTrees(CSharpSyntaxTree.ParseText(BindingGlobalUsings, path: "GalleryBinding.GlobalUsings.g.cs"));
+    }
+
+    internal static SemanticModel BindingModel(SyntaxNode node) => BindingModels.GetValue(node.SyntaxTree,
+        static tree => BindingCompilation.Value.AddSyntaxTrees(tree).GetSemanticModel(tree));
+
+    static ISymbol RequiredDeclaredSymbol(SemanticModel model, SyntaxNode declaration) =>
+        model.GetDeclaredSymbol(declaration, TestContext.Current.CancellationToken)
+        ?? throw new global::System.InvalidOperationException($"No symbol for lint declaration: {declaration}");
+
+    /// <summary>
+    /// Declarations bound by one state-hook call, including nested deconstruction leaves. Discovery
+    /// remains syntactic so it does not require a referenced definition of UseState or UseReducer;
+    /// every discovered declaration must have a symbol before it can participate in the rule.
+    /// </summary>
+    static IEnumerable<List<ISymbol>> StateSlots(SyntaxNode root)
+    {
+        var model = BindingModel(root);
         foreach (var node in root.DescendantNodes())
         {
             switch (node)
             {
-                // var (x, setX) = UseState(...)
                 case AssignmentExpressionSyntax
                 {
                     Right: InvocationExpressionSyntax deconstructed,
                     Left: DeclarationExpressionSyntax { Designation: ParenthesizedVariableDesignationSyntax parenthesized }
                 } when InvokedName(deconstructed) is "UseState" or "UseReducer":
                 {
-                    var names = parenthesized.Variables
-                        .OfType<SingleVariableDesignationSyntax>()
-                        .Select(v => v.Identifier.Text)
-                        .Where(n => n != "_")
-                        .ToList();
-
-                    if (names.Count > 0) yield return names;
+                    var symbols = parenthesized.DescendantNodes().OfType<SingleVariableDesignationSyntax>()
+                        .Select(designation => RequiredDeclaredSymbol(model, designation)).ToList();
+                    if (symbols.Count > 0) yield return symbols;
                     break;
                 }
-
-                // var state = UseState(...) — the tuple kept whole, then read as state.Item1.
                 case VariableDeclaratorSyntax { Initializer.Value: InvocationExpressionSyntax whole } declarator
                     when InvokedName(whole) is "UseState" or "UseReducer":
                 {
-                    yield return [declarator.Identifier.Text];
+                    yield return [RequiredDeclaredSymbol(model, declarator)];
                     break;
                 }
             }
@@ -1313,236 +1772,129 @@ public sealed class GallerySampleLintTests
             .ToList();
 
     /// <summary>
-    /// The names a node introduces <em>directly</em> into the scope it opens — lambda and
-    /// anonymous-method parameters, a <c>foreach</c> variable, the locals declared straight inside a
-    /// block or switch section, and a statement's pattern designations.
-    /// <para>
-    /// Deliberately not the whole subtree. A card that declares its own <c>url</c> is not touching a
-    /// page-level slot of the same name — but that only holds <em>within that declaration's scope</em>.
-    /// A card can read the page slot at its top level and separately bind the same name in a nested
-    /// lambda, and collecting bindings subtree-wide drops the genuine read along with the shadowed
-    /// one, reporting a coupled page as clean. Callers walk the ancestor chain of each identifier
-    /// instead, so shadowing is decided per occurrence.
-    /// </para>
-    /// <para>
-    /// The block and statement arms are deliberately <em>position-insensitive</em>: they return every
-    /// local a block declares, not only those declared before the identifier being tested. That looks
-    /// like a false-negative hole — an occurrence resolving outward past a same-named local declared
-    /// later would be reported as shadowed — but the shape does not exist in source that compiles.
-    /// C# reserves a simple name for one meaning per block (CS0136) and rejects a use that precedes
-    /// its declaration (CS0841, or CS0844 when the later local hides a field), so the ambiguity the
-    /// position check would resolve is a compile error before this lint ever parses it. Verified by
-    /// compiling the four candidate spellings — outer local read from an inner block, the same inside
-    /// a lambda body, a field read from a block that later declares the name, and a deconstruction
-    /// slot read before a same-named local — plus a local function capturing a later local, which is
-    /// CS0841 as well rather than the legal capture it looks like. Adding a <c>SpanStart</c> filter
-    /// would therefore change no answer on any input this lint can receive, while reading as though
-    /// it distinguishes something. If you are here to add one, produce a <em>compiling</em>
-    /// counterexample first; if you have one, this paragraph is wrong and the filter belongs.
-    /// </para>
+    /// Symbols a card reaches through local initializers and directly bound source helpers. A card
+    /// inside a helper follows its parameters back to actual arguments; a helper called by a card
+    /// contributes captured reads. Arguments stay at their own call sites, so independent calls do
+    /// not inherit one another's arguments merely because they share a parameter declaration.
     /// </summary>
-    static IEnumerable<string> NamesIntroducedBy(SyntaxNode node) => node switch
+    /// <remarks>
+    /// This remains a source lint: direct calls in this tree only, not delegate/virtual dispatch,
+    /// runtime card instances, assignments after declaration, or deconstruction aliases.
+    /// </remarks>
+    static HashSet<ISymbol> ReachableSymbols(InvocationExpressionSyntax card, SemanticModel model)
     {
-        SimpleLambdaExpressionSyntax lambda => [lambda.Parameter.Identifier.Text],
-        ParenthesizedLambdaExpressionSyntax lambda =>
-            lambda.ParameterList.Parameters.Select(parameter => parameter.Identifier.Text),
-        AnonymousMethodExpressionSyntax anonymous =>
-            anonymous.ParameterList is { } list
-                ? list.Parameters.Select(parameter => parameter.Identifier.Text)
-                : [],
+        var reachable = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var expandedLocals = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var expandedParameters = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var activeHelpers = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var methods = new Dictionary<InvocationExpressionSyntax, IMethodSymbol?>();
+        List<InvocationExpressionSyntax>? calls = null;
+        AddReferences(card);
+        return reachable;
 
-        // A parameter binds its name for the whole body, so a field spelled the same way is not what
-        // a site inside that body resolves to. Local functions are matched ahead of the general
-        // statement arm below because `LocalFunctionStatementSyntax` *is* a `StatementSyntax` — the
-        // same derived-before-base ordering `BlockSyntax` needs.
-        BaseMethodDeclarationSyntax method =>
-            method.ParameterList.Parameters.Select(parameter => parameter.Identifier.Text),
-        LocalFunctionStatementSyntax localFunction =>
-            localFunction.ParameterList.Parameters.Select(parameter => parameter.Identifier.Text),
-        ForEachStatementSyntax loop => [loop.Identifier.Text],
-        BlockSyntax block => DeclaredLocals(block.Statements),
-        SwitchSectionSyntax section => DeclaredLocals(section.Statements),
-
-        // Two binder kinds that introduce a name without declaring a local, a field or a
-        // designation, so a walk built from those three alone never sees them and an outer constant
-        // of the same name wins by default — the fail-open direction, in the rule written to catch
-        // exactly that class of mistake.
-        //
-        // `catch (UriFormatException url)` is legal beside a type-level `const string url`, and an
-        // exception variable concatenates to a string, so it does reach a `new Uri(...)` argument as
-        // a bare identifier. Checked against the compiler rather than assumed: the first repro used
-        // `url.Message`, which the rule rejects as a member access on its own, so it passed whether
-        // or not the binder was understood and would have pinned nothing.
-        CatchClauseSyntax catchClause =>
-            catchClause.Declaration?.Identifier.Text is { Length: > 0 } caught ? [caught] : [],
-
-        // Range variables (`from url in`, `let url =`, `join … into url`, `into url`) bind for the
-        // rest of the query and are none of the three either.
-        QueryExpressionSyntax query => RangeVariablesOf(query),
-
-        // Designations (`is { } v`, `out var v`, deconstruction) scope to the enclosing statement.
-        // Nested lambdas are skipped: a designation inside one belongs to the scope that lambda
-        // opens, and the walk visits that scope in its own right on the way up.
-        StatementSyntax statement => statement
-            .DescendantNodes(descend => descend is not AnonymousFunctionExpressionSyntax)
-            .OfType<SingleVariableDesignationSyntax>()
-            .Select(designation => designation.Identifier.Text),
-
-        _ => [],
-    };
-
-    /// <summary>
-    /// The nearest node that opens a declaration scope around <paramref name="node"/> — a block, a
-    /// switch section, or the member itself when nothing narrower encloses it.
-    /// </summary>
-    static SyntaxNode? ScopeOf(SyntaxNode node) =>
-        node.Ancestors().FirstOrDefault(ancestor =>
-            ancestor is BlockSyntax or SwitchSectionSyntax or MemberDeclarationSyntax);
-
-    /// <summary>
-    /// Every range variable a query introduces — <c>from</c>, <c>let</c>, <c>join</c>, a join's
-    /// <c>into</c>, and a continuation's <c>into</c>. Nested lambdas and nested queries are skipped:
-    /// each opens its own scope and the ancestor walk visits it in its own right.
-    /// </summary>
-    static IEnumerable<string> RangeVariablesOf(QueryExpressionSyntax query) =>
-        new[] { query.FromClause.Identifier.Text }.Concat(query.Body
-            .DescendantNodesAndSelf(descend =>
-                descend is not (AnonymousFunctionExpressionSyntax or QueryExpressionSyntax))
-            .SelectMany<SyntaxNode, string>(node => node switch
+        void AddReferences(SyntaxNode expression)
+        {
+            // A local function declaration is not a call. Lambdas are still scanned because the
+            // DSL uses them for view builders and event handlers, as in the original rule.
+            foreach (var node in expression.DescendantNodesAndSelf(static n => n is not LocalFunctionStatementSyntax))
             {
-                FromClauseSyntax from => [from.Identifier.Text],
-                LetClauseSyntax let => [let.Identifier.Text],
-                JoinClauseSyntax join => [join.Identifier.Text],
-                JoinIntoClauseSyntax joinInto => [joinInto.Identifier.Text],
-                QueryContinuationSyntax continuation => [continuation.Identifier.Text],
-                _ => [],
-            }));
+                if (node is InvocationExpressionSyntax invocation && CalledMethod(invocation) is { } method
+                    && method.DeclaringSyntaxReferences.Length > 0 && activeHelpers.Add(method))
+                {
+                    // A callee may read the same declaration with different parameters suppressed
+                    // by activeHelpers. Its memoized expansions must not suppress the caller's reads.
+                    var callerLocals = expandedLocals;
+                    var callerParameters = expandedParameters;
+                    expandedLocals = new(SymbolEqualityComparer.Default);
+                    expandedParameters = new(SymbolEqualityComparer.Default);
+                    foreach (var body in HelperBodies(method)) AddReferences(body);
+                    expandedLocals = callerLocals;
+                    expandedParameters = callerParameters;
+                    activeHelpers.Remove(method);
+                }
 
-    static IEnumerable<string> DeclaredLocals(SyntaxList<StatementSyntax> statements) =>
-        statements.SelectMany(statement => statement switch
-        {
-            LocalDeclarationStatementSyntax local =>
-                local.Declaration.Variables.Select(variable => variable.Identifier.Text),
-
-            // `var (url, setUrl) = UseState(...)` — the canonical Reactor slot — is not a
-            // `LocalDeclarationStatementSyntax` at all. Roslyn models a deconstruction as an
-            // assignment whose left side is a `DeclarationExpressionSyntax`, so a scan for
-            // declarators misses every slot the gallery actually declares. Nested lambdas are
-            // skipped: a designation inside one belongs to the scope that lambda opens, and the
-            // ancestor walk visits that scope in its own right.
-            ExpressionStatementSyntax expression =>
-                expression.DescendantNodes(descend => descend is not AnonymousFunctionExpressionSyntax)
-                    .OfType<DeclarationExpressionSyntax>()
-                    .SelectMany(declaration => declaration.Designation.DescendantNodesAndSelf()
-                        .OfType<SingleVariableDesignationSyntax>())
-                    .Select(designation => designation.Identifier.Text),
-
-            _ => [],
-        });
-
-    /// <summary>
-    /// Whether this particular occurrence of an identifier resolves to a binding introduced somewhere
-    /// between it and <paramref name="root"/>, rather than to the page-level name it spells.
-    /// </summary>
-    static bool IsShadowedWithin(IdentifierNameSyntax identifier, SyntaxNode root)
-    {
-        var name = identifier.Identifier.Text;
-
-        for (var node = identifier.Parent; node is not null; node = node.Parent)
-        {
-            if (NamesIntroducedBy(node).Contains(name, global::System.StringComparer.Ordinal))
-                return true;
-
-            if (ReferenceEquals(node, root)) break;
+                if (node is not IdentifierNameSyntax identifier
+                    // A named argument labels the callee's parameter; it does not read that parameter.
+                    || identifier.Parent is NameColonSyntax { Parent: ArgumentSyntax }
+                    || model.GetSymbolInfo(identifier, TestContext.Current.CancellationToken).Symbol is not { } symbol)
+                    continue;
+                reachable.Add(symbol);
+                if (symbol is ILocalSymbol && expandedLocals.Add(symbol))
+                {
+                    foreach (var reference in symbol.DeclaringSyntaxReferences)
+                        if (reference.GetSyntax(TestContext.Current.CancellationToken) is VariableDeclaratorSyntax
+                            { Initializer.Value: { } initializer } declaration
+                            && declaration.Ancestors().OfType<InvocationExpressionSyntax>().All(a => InvokedName(a) != "SampleCard"))
+                            AddReferences(initializer);
+                }
+                else if (symbol is IParameterSymbol parameter
+                    && parameter.ContainingSymbol is IMethodSymbol owner
+                    && !activeHelpers.Contains(owner.OriginalDefinition)
+                    && expandedParameters.Add(parameter))
+                {
+                    // Parameters of a forward-expanded helper are already covered by arguments in
+                    // the caller's syntax. Looking up ALL callers here would mix distinct cards.
+                    calls ??= InvokedCalls();
+                    foreach (var call in calls)
+                        if (SymbolEqualityComparer.Default.Equals(CalledMethod(call), owner.OriginalDefinition))
+                            foreach (var argument in call.ArgumentList.Arguments)
+                                if (SymbolEqualityComparer.Default.Equals(ArgumentParameter(call, argument, owner), parameter))
+                                    AddReferences(argument.Expression);
+                }
+            }
         }
 
-        return false;
-    }
-
-    /// <summary>
-    /// Every name a card reaches, following locals declared beside it to a fixed point. A page that
-    /// lifts a card's body out — <c>var first = WebView2(url);</c> then <c>SampleCard("one", first, …)</c>
-    /// — mentions only <c>first</c> inside the card, so a detector reading the card subtree alone
-    /// would report the page clean while it still shares <c>url</c> with its neighbour.
-    /// </summary>
-    static HashSet<string> ReachableNames(InvocationExpressionSyntax card)
-    {
-        var reachable = new HashSet<string>(
-            card.DescendantNodes().OfType<IdentifierNameSyntax>()
-                .Where(identifier => !IsShadowedWithin(identifier, card))
-                .Select(identifier => identifier.Identifier.Text),
-            global::System.StringComparer.Ordinal);
-
-        var member = card.FirstAncestorOrSelf<MemberDeclarationSyntax>();
-        if (member is null) return reachable;
-
-        // Locals of the enclosing member that are declared outside every card — the ones a card can
-        // name without containing them.
-        //
-        // Filtered to declarations whose scope encloses *this* card, because a name does not map to
-        // one declarator: two disjoint sibling blocks may each declare it (legal C#, no CS0136,
-        // since the scopes never overlap). Choosing between them by document order chooses a
-        // declarator the card may not be able to see, and then the widening pass reads the wrong
-        // initializer — the card stops reaching the page slot and a coupled page reports clean.
-        // Fail-open, in the guard for issue #982, one level out from the card scan. `Last()` is not
-        // the fix either: it just moves which of the two orderings breaks, which is why the scope
-        // filter is pinned below by a *pair* of rows, decoy-first and decoy-second.
-        //
-        // The tie-break after it is defensive, and measured to be unreachable rather than assumed
-        // so: `member` above is the enclosing *method*, so a field is never a candidate, and two
-        // locals that both enclose this card are necessarily in nested scopes — where CS0136
-        // forbids them sharing a name. Replacing the tie-break with a throw-on-ambiguity ran clean
-        // over every row here and over the real gallery tree, so each group holds exactly one
-        // declarator today. Kept deterministic (innermost = the scope that starts last) so that if
-        // some future shape does reach it, it picks the one C# would rather than an arbitrary one.
-        // Note this means no row here pins the *ordering* — flipping it changes nothing, by design.
-        var lifted = member.DescendantNodes()
-            .OfType<VariableDeclaratorSyntax>()
-            .Where(v => v.Initializer is not null)
-            .Where(v => v.Ancestors().OfType<InvocationExpressionSyntax>().All(a => InvokedName(a) != "SampleCard"))
-            .Where(v => ScopeOf(v) is { } scope && scope.Span.Contains(card.Span))
-            .GroupBy(v => v.Identifier.Text, global::System.StringComparer.Ordinal)
-            .ToDictionary(
-                g => g.Key,
-                // All candidates enclose the card, so they are nested in one another and the
-                // innermost is the one that starts last.
-                g => g.OrderByDescending(v => ScopeOf(v)!.SpanStart).First(),
-                global::System.StringComparer.Ordinal);
-
-        // A lifted local can be built from another, so widen until nothing new appears.
-        bool grew;
-        do
+        IEnumerable<SyntaxNode> HelperBodies(IMethodSymbol method)
         {
-            grew = false;
-
-            // Snapshotted and materialised before the adds below: `reachable` is what we are
-            // widening, so the pass has to read the set as it stood when the pass began.
-            // One `TryGetValue` rather than `ContainsKey` + indexer, and the initializer is bound
-            // by pattern: `lifted` is built from a `.Where(v => v.Initializer is not null)` ~15
-            // lines up, but that filter cannot narrow the dictionary's *value type*, so reading
-            // `.Initializer!.Value` here would be an unchecked assertion resting on a guard in a
-            // different statement — the kind that survives an edit to the guard.
-            var initializers = reachable.ToList()
-                .SelectMany(name => lifted.TryGetValue(name, out var declarator)
-                                    && declarator.Initializer?.Value is { } value
-                    ? new[] { value }
-                    : [])
-                .ToList();
-
-            foreach (var initializer in initializers)
+            foreach (var reference in method.DeclaringSyntaxReferences)
             {
-                // Same per-occurrence shadowing the card subtree gets above: a lambda parameter or
-                // local bound *inside* the initializer is not the page-level slot that happens to
-                // share its name. `Repeat(items, value => Text(value))` must not make a slot named
-                // `value` reachable, or a page with no coupling at all reports as coupled — while an
-                // initializer that both reads the slot and rebinds the name deeper still must.
-                foreach (var id in initializer.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
-                             .Where(id => !IsShadowedWithin(id, initializer)))
-                    grew |= reachable.Add(id.Identifier.Text);
+                if (reference.SyntaxTree != model.SyntaxTree) continue;
+                var body = reference.GetSyntax(TestContext.Current.CancellationToken) switch
+                {
+                    LocalFunctionStatementSyntax local => (SyntaxNode?)local.Body ?? local.ExpressionBody?.Expression,
+                    MethodDeclarationSyntax member => (SyntaxNode?)member.Body ?? member.ExpressionBody?.Expression,
+                    _ => null,
+                };
+                if (body is not null) yield return body;
             }
-        } while (grew);
+        }
 
-        return reachable;
+        List<InvocationExpressionSyntax> InvokedCalls()
+        {
+            // Member bodies remain the lint's roots. Local-function bodies contribute calls only
+            // after a direct invocation; an uncalled chain/cycle must not invent incoming arguments.
+            var reached = new HashSet<InvocationExpressionSyntax>();
+            var expandedFunctions = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+            var pending = new Queue<SyntaxNode>();
+            pending.Enqueue(model.SyntaxTree.GetRoot(TestContext.Current.CancellationToken));
+            while (pending.TryDequeue(out var source))
+                foreach (var invocation in source.DescendantNodesAndSelf(static n => n is not LocalFunctionStatementSyntax)
+                    .OfType<InvocationExpressionSyntax>())
+                    if (reached.Add(invocation) && CalledMethod(invocation) is { MethodKind: MethodKind.LocalFunction } local
+                        && expandedFunctions.Add(local))
+                        foreach (var body in HelperBodies(local)) pending.Enqueue(body);
+            return reached.ToList();
+        }
+
+        IMethodSymbol? CalledMethod(InvocationExpressionSyntax invocation)
+        {
+            if (methods.TryGetValue(invocation, out var cached)) return cached;
+            var info = model.GetSymbolInfo(invocation, TestContext.Current.CancellationToken);
+            var method = info.Symbol as IMethodSymbol;
+            // A reduced extension call and virtual dispatch need receiver/dispatch analysis.
+            method = method is { ReducedFrom: null, IsVirtual: false, IsAbstract: false, IsOverride: false }
+                ? method.OriginalDefinition : null;
+            return methods[invocation] = method;
+        }
+
+        static IParameterSymbol? ArgumentParameter(InvocationExpressionSyntax invocation, ArgumentSyntax argument, IMethodSymbol method)
+        {
+            if (argument.NameColon is { } named)
+                return method.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.ValueText);
+            var index = invocation.ArgumentList.Arguments.IndexOf(argument);
+            if (index < method.Parameters.Length) return method.Parameters[index];
+            return method.Parameters.LastOrDefault() is { IsParams: true } rest ? rest : null;
+        }
     }
 
     /// <summary>
@@ -1559,22 +1911,68 @@ public sealed class GallerySampleLintTests
     /// several, so callers reporting this to a human should carry it rather than assert the
     /// consequence bare.
     /// </remarks>
-    static IReadOnlyList<(string Names, List<InvocationExpressionSyntax> Cards)> CrossCardState(SyntaxNode root)
+    internal static IReadOnlyList<(string Names, List<InvocationExpressionSyntax> Cards)> CrossCardState(SyntaxNode root)
     {
         var cards = SampleCards(root);
         if (cards.Count < 2) return [];
 
-        var reachable = cards.ToDictionary(c => c, ReachableNames);
+        var model = BindingModel(root);
+        var reachable = cards.ToDictionary(c => c, c => ReachableSymbols(c, model));
         var shared = new List<(string, List<InvocationExpressionSyntax>)>();
 
         foreach (var slot in StateSlots(root))
         {
             var touched = cards.Where(card => slot.Any(reachable[card].Contains)).ToList();
 
-            if (touched.Count > 1) shared.Add((string.Join("/", slot), touched));
+            if (touched.Count > 1) shared.Add((string.Join("/", slot.Select(symbol => symbol.Name)), touched));
         }
 
         return shared;
+    }
+
+    [Fact]
+    public void GallerySourceHelpers_BindWithoutCandidateRecovery()
+    {
+        var bound = 0;
+        var failures = new List<string>();
+        foreach (var (path, root) in Pages())
+        {
+            var model = BindingModel(root);
+            foreach (var call in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            {
+                var info = model.GetSymbolInfo(call, TestContext.Current.CancellationToken);
+                if (info.Symbol is IMethodSymbol method
+                    && method.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == root.SyntaxTree))
+                    bound++;
+                else if (info.CandidateSymbols.OfType<IMethodSymbol>()
+                    .Any(m => m.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == root.SyntaxTree)))
+                    failures.Add($"{Where(path, call)}: {call} ({info.CandidateReason})");
+            }
+        }
+        Assert.True(bound >= 20, $"Only {bound} source helper calls bound; the guard lost its positive controls.");
+        Assert.True(failures.Count == 0, "Source helpers must bind without candidate recovery:\n" + string.Join("\n", failures));
+    }
+
+    [Fact]
+    public void GalleryStateHooks_BindToReactorWithoutSourceDefinitions()
+    {
+        var count = 0;
+        foreach (var (path, root) in Pages())
+        {
+            var model = BindingModel(root);
+            foreach (var hook in root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .Where(i => InvokedName(i) is "UseState" or "UseReducer"))
+            {
+                var info = model.GetSymbolInfo(hook, TestContext.Current.CancellationToken);
+                Assert.True(info.Symbol is IMethodSymbol,
+                    $"{Where(path, hook)}: hook did not bind ({info.CandidateReason}): {hook}");
+                var method = (IMethodSymbol)info.Symbol!;
+                Assert.Equal("Microsoft.UI.Reactor", method.ContainingAssembly.Name);
+                Assert.Equal("Microsoft.UI.Reactor.Core.Component", method.ContainingType.ToDisplayString());
+                count++;
+            }
+        }
+        Assert.True(count >= 150, $"Only {count} gallery hook calls were inspected; the binding guard lost coverage.");
     }
 
     [Fact]
@@ -1585,8 +1983,18 @@ public sealed class GallerySampleLintTests
         // Issue #982 was two cards driven by one slot, so a page that stopped presenting two cards
         // — or whose slots stopped being found — would satisfy the real assertion for the wrong
         // reason. Both counts are what makes the sharing question askable at all.
-        Assert.True(SampleCards(root).Count >= 2, $"{Rel(path)} no longer has two SampleCards to compare.");
-        Assert.True(StateSlots(root).Count() >= 2, $"{Rel(path)} no longer has two UseState slots to compare.");
+        var cards = SampleCards(root);
+        var slots = StateSlots(root).ToList();
+        Assert.True(cards.Count >= 2, $"{Rel(path)} no longer has two SampleCards to compare.");
+        Assert.True(slots.Count >= 2, $"{Rel(path)} no longer has two UseState slots to compare.");
+
+        // Declaration/card floors alone stay green if every use-site binding is dropped.
+        // Both real cards must reach state before their independence is meaningful.
+        var slotSymbols = new HashSet<ISymbol>(slots.SelectMany(slot => slot), SymbolEqualityComparer.Default);
+        var model = BindingModel(root);
+        foreach (var card in cards)
+            Assert.True(ReachableSymbols(card, model).Overlaps(slotSymbols),
+                $"{Where(path, card)} reaches no bound state-slot symbol — the sharing check would pass without inspecting its state.");
 
         var shared = CrossCardState(root)
             .Select(s => $"{Where(path, s.Cards[0])}: `{s.Names}` is read by {s.Cards.Count} cards " +
@@ -1789,6 +2197,17 @@ public sealed class GallerySampleLintTests
             return result;
         }
         { var listing = TextBlock(""literal""); }")]
+    // No hook definition is available in this fragment, matching the real page parser's input.
+    [InlineData(1, @"
+        var ((a, b), setAB) = UseState((""x"", ""y""));
+        return VStack(
+            SampleCard(""one"", TextBlock(a), ""snippet""),
+            SampleCard(""two"", TextBlock(b), ""snippet""));")]
+    // No source hook stub is needed: the Reactor reference binds the helper's actual argument.
+    [InlineData(1, @"
+        var (a, setA) = UseState(""x"");
+        Element Card(string a) => SampleCard(""one"", TextBlock(a), ""snippet"");
+        return VStack(Card(a), SampleCard(""two"", TextBlock(a), ""snippet""));")]
     public void CrossCardRule_ReportsOnlySlotsSpanningCards(int expected, string body)
     {
         var root = CSharpSyntaxTree.ParseText($@"
@@ -1832,6 +2251,10 @@ public sealed class GallerySampleLintTests
         // identifies a slot by this key cannot mean one of them rather than the other.
         Assert.Equal(2, slots.Count);
         Assert.Single(slots.Select(s => s.Names).Distinct(global::System.StringComparer.Ordinal));
+        Assert.Equal(["one", "two"], slots[0].Cards.Select(card =>
+            ((LiteralExpressionSyntax)card.ArgumentList.Arguments[0].Expression).Token.ValueText));
+        Assert.Equal(["three", "four"], slots[1].Cards.Select(card =>
+            ((LiteralExpressionSyntax)card.ArgumentList.Arguments[0].Expression).Token.ValueText));
     }
 
 
@@ -2019,53 +2442,28 @@ public sealed class GallerySampleLintTests
     }
 
     /// <summary>
-    /// The declared type of the nearest binding of <paramref name="name"/> visible from
-    /// <paramref name="site"/>, where the syntax carries one.
+    /// The explicit type syntax carried by the declaration this assignment target binds to. Symbol
+    /// identity selects the declaration; the existing URI type policy still interprets its syntax.
     /// </summary>
-    /// <remarks>
-    /// Shares the outward walk with <see cref="ResolvesTo"/> rather than scanning the member for a
-    /// declarator of that name, so a shadowing binding wins exactly as the compiler would resolve it.
-    /// </remarks>
-    static TypeSyntax? DeclaredTypeOfName(string name, SyntaxNode site)
-    {
-        for (var node = site; node is not null; node = node.Parent)
-        {
-            if (NamesIntroducedBy(node).Contains(name, global::System.StringComparer.Ordinal))
-                return DeclaredTypeIn(node, name);
-
-            if (node is TypeDeclarationSyntax) break;
-        }
-
-        return null;
-    }
-
-    /// <summary>The type a single binding scope declares <paramref name="name"/> with, if any.</summary>
-    /// <remarks>
-    /// Nested blocks are deliberately not descended into. A declaration inside one is not visible to
-    /// a site outside it, and a site <em>inside</em> it never reaches this scope —
-    /// <see cref="DeclaredTypeOfName"/> walks outward, so the inner block is offered its own
-    /// declarations first and wins there.
-    /// </remarks>
-    static TypeSyntax? DeclaredTypeIn(SyntaxNode scope, string name) =>
-        scope.DescendantNodes(descendIntoChildren: child => ReferenceEquals(child, scope) || child is not (BlockSyntax or MemberDeclarationSyntax))
-            .OfType<VariableDeclarationSyntax>()
-            .FirstOrDefault(declaration => declaration.Variables.Any(v => v.Identifier.Text == name))?.Type
-        ?? scope.ChildNodes()
-            .OfType<ParameterListSyntax>()
-            .SelectMany(list => list.Parameters)
-            .FirstOrDefault(parameter => parameter.Identifier.Text == name)?.Type;
+    static TypeSyntax? DeclaredTypeOfName(IdentifierNameSyntax identifier) =>
+        BindingModel(identifier).GetSymbolInfo(identifier, TestContext.Current.CancellationToken).Symbol?
+            .DeclaringSyntaxReferences.Select(reference => reference.GetSyntax(TestContext.Current.CancellationToken))
+            .Select(declaration => declaration switch
+            {
+                VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax variable } => variable.Type,
+                ParameterSyntax parameter => parameter.Type,
+                ForEachStatementSyntax loop => loop.Type,
+                _ => null,
+            }).FirstOrDefault(type => type is not null);
 
     /// <summary>
-    /// The declared type a target-typed <c>new(...)</c> is initializing, where the syntax carries
-    /// one. The gallery uses <c>new(...)</c> heavily for record collection initializers, so this
-    /// must key off the declared type rather than flagging every implicit construction.
+    /// The syntactic fallback for a target-typed <c>new(...)</c>. The semantic model supplies lambda
+    /// and custom-delegate return targets; these arms also handle incomplete page fragments whose
+    /// surrounding types or factory declarations are unavailable to the compilation.
     /// </summary>
     /// <remarks>
-    /// A lambda body — <c>Func&lt;string, Uri&gt; f = s =&gt; new(s);</c> — is the known limit. The
-    /// target type there is the delegate's <em>return</em> type, which is not present in the syntax
-    /// at all: recovering it means knowing that <c>Func</c>'s last type argument is the return, which
-    /// is a guess about one BCL delegate rather than a rule, and it is wrong for any custom delegate.
-    /// Measured as a real fail-open gap; it needs a <c>SemanticModel</c>, not another arm.
+    /// Only the existing declared-type contexts belong here. Delegate return types are resolved by
+    /// <see cref="SemanticUriTarget"/>, not guessed from generic argument positions.
     /// </remarks>
     static TypeSyntax? TargetTypeOf(ImplicitObjectCreationExpressionSyntax creation) => AscendTypePreserving(creation) switch
     {
@@ -2078,10 +2476,10 @@ public sealed class GallerySampleLintTests
             ArrowExpressionClauseSyntax { Parent: LocalFunctionStatementSyntax local } => local.ReturnType,
 
             // `u = new(t)` carries its type on `u`'s declaration, not at the construction. Resolved
-            // through the same outward walk the shadowing rules use, so an inner `u` wins.
+            // by symbol identity, so an inner `u` wins over a same-named field or local.
             AssignmentExpressionSyntax assignment
                 when ReferenceEquals(assignment.Right, target) && assignment.Left is IdentifierNameSyntax left =>
-                    DeclaredTypeOfName(left.Identifier.Text, assignment),
+                    DeclaredTypeOfName(left),
 
             // Nearest enclosing *function*, not nearest enclosing method. A `return` inside a local
             // function whose ancestor chain continues into `Element Render()` would otherwise be typed
@@ -2109,13 +2507,28 @@ public sealed class GallerySampleLintTests
             ? named.Name.Identifier.Text == parameter.Name
             : arguments.Arguments.IndexOf(argument) == parameter.Index);
 
+    static bool? SemanticUriTarget(ImplicitObjectCreationExpressionSyntax creation)
+    {
+        var model = BindingModel(creation);
+        var target = model.GetTypeInfo(creation, TestContext.Current.CancellationToken).ConvertedType;
+        // An unresolved `Uri?` can appear as Nullable<error> in an incomplete fragment.
+        if (target is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable
+            && nullable.TypeArguments[0].TypeKind == TypeKind.Error)
+            return null;
+        // A resolved non-Uri target is authoritative too. Use syntax only when binding is missing.
+        return target is null || target.TypeKind == TypeKind.Error
+            ? null
+            : SymbolEqualityComparer.Default.Equals(target, model.Compilation.GetTypeByMetadataName("System.Uri"));
+    }
+
     static bool IsUriCreation(BaseObjectCreationExpressionSyntax creation, HashSet<string> uriTypeNames) => creation switch
     {
         ObjectCreationExpressionSyntax explicitCreation =>
             RightmostName(explicitCreation.Type) is { } name && uriTypeNames.Contains(name),
         ImplicitObjectCreationExpressionSyntax implicitCreation =>
-            (RightmostName(TargetTypeOf(implicitCreation)) is { } name && uriTypeNames.Contains(name))
-            || IsArgumentToUriTakingFactory(implicitCreation),
+            SemanticUriTarget(implicitCreation)
+            ?? ((RightmostName(TargetTypeOf(implicitCreation)) is { } name && uriTypeNames.Contains(name))
+                || IsArgumentToUriTakingFactory(implicitCreation)),
         _ => false,
     };
 
@@ -2143,177 +2556,56 @@ public sealed class GallerySampleLintTests
     }
 
     /// <summary>
-    /// Whether an expression is <em>fixed</em>: assigned once from a literal and unable to differ
-    /// between two renders. Deliberately not "compile-time constant" — only <c>const</c> is that,
-    /// and the rule also accepts a <c>static readonly</c> initialized from a literal, which is
-    /// created at runtime by the static constructor but still cannot carry half-typed input into
-    /// <c>new Uri(...)</c>. Inability to vary is the property that makes a throw impossible; being
-    /// known to the compiler is merely one way to have it.
+    /// A string literal, accepted declaration, or concatenation of fixed values. This preserves the
+    /// existing value policy: semantic binding identifies declarations, not additional safe forms.
+    /// An unresolved use or method group is never vouched for by a same-named declaration.
     /// </summary>
-    static bool IsFixedValue(ExpressionSyntax expression, HashSet<string> names) => expression switch
+    static bool IsFixedValue(ExpressionSyntax expression, HashSet<ISymbol> symbols, SemanticModel model) => expression switch
     {
         LiteralExpressionSyntax literal => literal.IsKind(SyntaxKind.StringLiteralExpression),
-        IdentifierNameSyntax identifier => names.Contains(identifier.Identifier.Text),
-        ParenthesizedExpressionSyntax parenthesized => IsFixedValue(parenthesized.Expression, names),
-        // `Scheme + Host` is fixed exactly when both halves are.
+        IdentifierNameSyntax identifier =>
+            model.GetSymbolInfo(identifier, TestContext.Current.CancellationToken).Symbol is { } symbol && symbols.Contains(symbol),
+        ParenthesizedExpressionSyntax parenthesized => IsFixedValue(parenthesized.Expression, symbols, model),
         BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.AddExpression) =>
-            IsFixedValue(binary.Left, names) && IsFixedValue(binary.Right, names),
+            IsFixedValue(binary.Left, symbols, model) && IsFixedValue(binary.Right, symbols, model),
         _ => false,
     };
 
     /// <summary>
-    /// Whether a name is bound by something between <paramref name="site"/> and its enclosing type —
-    /// a local, a parameter, a lambda parameter, a <c>foreach</c> variable, a pattern designation.
-    /// <para>
-    /// The counterpart of <see cref="IsShadowedWithin"/> for names reached by <em>declaration</em>
-    /// rather than by occurrence. A type's <c>const</c> and <c>static readonly</c> fields are visible
-    /// throughout the type, so a name set built from its members needs no scope walk to be reached —
-    /// which is precisely why it needs one to be trusted. C# lets a local or a parameter hide a field
-    /// of the same name, and then the constant the set is vouching for is not what the site resolves
-    /// to. Unfiltered, that is issue #982's own shape reported as clean: a page-level
-    /// <c>const string url</c> beside a <c>UseState</c> slot spelled the same way.
-    /// </para>
+    /// Const declarations and static readonly fields whose initializers satisfy the existing fixed
+    /// value policy. Bind dependencies at each initializer's own position, not at a later URI use.
+    /// Scope and shadowing are then consequences of symbol equality rather than name filters.
     /// </summary>
-    static bool IsShadowedAt(string name, SyntaxNode site)
+    static HashSet<ISymbol> AcceptedSymbols(SyntaxNode root, HashSet<string> uriTypeNames, SemanticModel model)
     {
-        for (var node = site; node is not null; node = node.Parent)
-        {
-            if (NamesIntroducedBy(node).Contains(name, global::System.StringComparer.Ordinal))
-                return true;
-
-            if (node is TypeDeclarationSyntax) break;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Whether the nearest binding of <paramref name="name"/> above <paramref name="site"/> is the one
-    /// <paramref name="declaringScope"/> introduces — that is, whether this declaration is what the
-    /// site actually sees.
-    /// <para>
-    /// The local-tier counterpart of <see cref="IsShadowedAt"/>, which cannot be reused here: a const
-    /// local is itself a binding, so it would always report as shadowed by its own declaration.
-    /// "Declared in a scope that encloses the site" is a weaker question than "what the site resolves
-    /// to", and only the second is sound — a lambda parameter may legally shadow an enclosing const
-    /// local (this is not CS0136), which lets a constant vouch for a name the site reads as a
-    /// runtime value.
-    /// </para>
-    /// </summary>
-    static bool ResolvesTo(string name, SyntaxNode site, SyntaxNode declaringScope)
-    {
-        for (var node = site; node is not null; node = node.Parent)
-        {
-            if (NamesIntroducedBy(node).Contains(name, global::System.StringComparer.Ordinal))
-                return ReferenceEquals(node, declaringScope);
-
-            if (node is TypeDeclarationSyntax) break;
-        }
-
-        return false;
-    }
-
-    /// <summary>Names a <c>new Uri(...)</c> at <paramref name="site"/> may safely reference.</summary>
-    /// <remarks>
-    /// Two tiers, and the scoping is the point:
-    /// <list type="bullet">
-    /// <item><c>const</c> fields of the enclosing type(s) <em>that the site is not shadowed from</em>,
-    /// and the <c>const</c> locals the site <em>actually resolves to</em>. A file-wide set would let
-    /// an unrelated <c>const string url</c>
-    /// in one method whitelist a runtime <c>url</c> in another — which is issue #982 itself,
-    /// undetected — and a member-wide set does the same thing across two sibling blocks. A field is
-    /// visible throughout its type without any scope walk, which is exactly why one is needed to
-    /// trust it: a local or a parameter may legally hide it, and then the constant being vouched for
-    /// is not what the site resolves to;</item>
-    /// <item><c>static readonly</c> fields — under the same shadowing filter — whose own initializer
-    /// is a fixed value or a
-    /// <c>new Uri(...)</c> over accepted arguments. That covers <c>new Uri(BaseUri, "page.html")</c>
-    /// without hand-waving: the referenced field's construction is checked by this same rule, so
-    /// accepting the reference adds no unchecked value. A <c>static readonly</c> initialized from a
-    /// runtime call is <em>not</em> accepted.</item>
-    /// </list>
-    /// Both tiers iterate to a fixed point so a chain — or a field referenced before it is declared —
-    /// resolves regardless of declaration order.
-    /// </remarks>
-    static HashSet<string> AcceptedNames(SyntaxNode site, HashSet<string> uriTypeNames)
-    {
-        var names = new HashSet<string>(global::System.StringComparer.Ordinal);
-
-        var constants = site.Ancestors().OfType<TypeDeclarationSyntax>()
-            .SelectMany(type => type.Members.OfType<FieldDeclarationSyntax>())
-            .Where(field => field.Modifiers.Any(SyntaxKind.ConstKeyword))
-            .SelectMany(field => field.Declaration.Variables)
-            .Where(variable => !IsShadowedAt(variable.Identifier.Text, site))
-            .ToList();
-
-        // Only the blocks that actually enclose the site. `member.DescendantNodes()` would also
-        // reach a *sibling* block, and this is legal C#:
-        //
-        //     { const string url = "https://example.com"; }
-        //     { var (url, setUrl) = UseState(""); var u = new Uri(url); }
-        //
-        // — two non-overlapping scopes, no CS0136, and a member-wide set would accept the second
-        // `url` on the strength of the first. That is the same scoping bug as the file-wide set
-        // this replaced, one level in.
-        foreach (var scope in site.Ancestors().TakeWhile(node => node is not MemberDeclarationSyntax))
-        {
-            constants.AddRange(scope.ChildNodes()
-                .OfType<LocalDeclarationStatementSyntax>()
-                .Where(local => local.Modifiers.Any(SyntaxKind.ConstKeyword))
-                .SelectMany(local => local.Declaration.Variables)
-                .Where(variable => ResolvesTo(variable.Identifier.Text, site, scope)));
-        }
-
-        var staticReadonly = site.Ancestors().OfType<TypeDeclarationSyntax>()
-            .SelectMany(type => type.Members.OfType<FieldDeclarationSyntax>())
-            .Where(field => field.Modifiers.Any(SyntaxKind.StaticKeyword) && field.Modifiers.Any(SyntaxKind.ReadOnlyKeyword))
-            .SelectMany(field => field.Declaration.Variables)
-            .Where(variable => !IsShadowedAt(variable.Identifier.Text, site))
-            .ToList();
-
-        // Materialised once, outside the fixed-point loop: the filter is a property of the syntax
-        // and cannot change, while `names` below grows on every pass and must stay inside.
-        //
-        // Filter and projection are the same step deliberately. A bare
-        // `.Where(d => d.Initializer?.Value is not null)` does not narrow the *element type* —
-        // C# flow analysis does not carry a predicate's narrowing out of the lambda — so the loop
-        // body would have to re-extract behind a null-forgiving `d.Initializer!.Value`, an
-        // unchecked assertion sitting ~15 lines from the guard that justifies it. Binding `value`
-        // in the pattern keeps the hoist and the non-null guarantee in one expression, so editing
-        // the filter cannot leave a latent dereference behind.
-        var initialized = constants.Concat(staticReadonly)
-            .SelectMany(declarator => declarator.Initializer?.Value is { } value
-                ? new[] { (Name: declarator.Identifier.Text, Value: value) }
+        var symbols = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var initialized = root.DescendantNodes().OfType<VariableDeclaratorSyntax>()
+            .Where(variable => variable.Parent?.Parent switch
+            {
+                LocalDeclarationStatementSyntax local => local.Modifiers.Any(SyntaxKind.ConstKeyword),
+                FieldDeclarationSyntax field => field.Modifiers.Any(SyntaxKind.ConstKeyword)
+                    || (field.Modifiers.Any(SyntaxKind.StaticKeyword) && field.Modifiers.Any(SyntaxKind.ReadOnlyKeyword)),
+                _ => false,
+            })
+            .SelectMany(declaration => declaration.Initializer?.Value is { } value
+                ? new[] { (Symbol: RequiredDeclaredSymbol(model, declaration), Value: value) }
                 : [])
             .ToList();
 
-        // `Add` drives the fixed point: it returns false for a name already accepted, so the pass
-        // ends without a `Contains` entry guard. That guard was load-bearing for termination
-        // rather than an optimisation — paired with an unconditional `grew = true` it was the
-        // only thing stopping the loop spinning forever — so hoisting it into a lazy
-        // `.Where(d => !names.Contains(...))` would have made termination depend on the pipeline
-        // interleaving pull-by-pull with the `Add` below, and a later `.ToList()` on that pipeline
-        // would hang the test with no visible cause. Acceptance is monotone in `names`, so
-        // re-testing an accepted declarator is wasted work, never a different answer.
         bool grew;
         do
         {
             grew = false;
-
-            foreach (var (name, value) in initialized)
+            foreach (var (symbol, value) in initialized)
             {
-                var accepted = IsFixedValue(value, names)
-                               || (value is BaseObjectCreationExpressionSyntax creation
-                                   && IsUriCreation(creation, uriTypeNames)
-                                   && UrlArguments(creation).All(a => IsFixedValue(a, names)));
-
-                if (accepted)
-                    grew |= names.Add(name);
+                var accepted = IsFixedValue(value, symbols, model)
+                    || (value is BaseObjectCreationExpressionSyntax creation
+                        && IsUriCreation(creation, uriTypeNames)
+                        && UrlArguments(creation).All(argument => IsFixedValue(argument, symbols, model)));
+                if (accepted) grew |= symbols.Add(symbol);
             }
-        }
-        while (grew);
-
-        return names;
+        } while (grew);
+        return symbols;
     }
 
     /// <summary>
@@ -2322,19 +2614,20 @@ public sealed class GallerySampleLintTests
     /// can be driven over synthetic source — a scan of a clean tree cannot tell a working detector
     /// from one that reports nothing.
     /// </summary>
-    static IReadOnlyList<(BaseObjectCreationExpressionSyntax Site, ExpressionSyntax Argument)> RuntimeUriArguments(SyntaxNode root)
+    internal static IReadOnlyList<(BaseObjectCreationExpressionSyntax Site, ExpressionSyntax Argument)> RuntimeUriArguments(SyntaxNode root)
     {
         var uriTypeNames = UriTypeNames(root);
         var offenders = new List<(BaseObjectCreationExpressionSyntax, ExpressionSyntax)>();
 
+        var model = BindingModel(root);
+        var symbols = AcceptedSymbols(root, uriTypeNames, model);
+
         foreach (var creation in UriCreations(root, uriTypeNames))
         {
-            var names = AcceptedNames(creation, uriTypeNames);
-
             // First offending argument only — one finding per site reads better than one per
             // argument, and `new Uri(base, relative)` would otherwise report twice.
             var runtime = UrlArguments(creation)
-                .Where(argument => !IsFixedValue(argument, names))
+                .Where(argument => !IsFixedValue(argument, symbols, model))
                 .Take(1);
 
             foreach (var argument in runtime)
