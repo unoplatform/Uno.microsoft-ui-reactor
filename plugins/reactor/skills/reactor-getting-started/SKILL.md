@@ -52,7 +52,9 @@ description: "Reactor essentials in one place — React-to-Reactor mental model,
 
 `dotnet new reactor -n <Name>` scaffolds the canonical shape: `App.cs` (entry point + initial component, with the `using` block at the top) plus `<Name>.csproj`. Richer shells: `reactor-mvu`, `reactor-navview`, `reactor-tabview`. See the anti-probe + `mur check` notes under "Use a `.csproj` …" below for what comes out of the scaffold.
 
-For a single-file `dotnet run App.cs` demo (no `.csproj`), prepend the file-level `#:package` / `#:property` headers — see `reactor-build-and-check`'s single-file-scripts section.
+For a single-file `dotnet run App.cs` demo (no `.csproj`), `dotnet new reactor-singlefile -n <Name>` scaffolds `<Name>/<Name>.cs` with the file-level `#:package` / `#:property` header already in place. Keep all the code in that file, because a file-based app compiles only that one file. From its folder, run `mur check <Name>.cs` when available or `dotnet build <Name>.cs` otherwise. For self-contained builds or help with the file header, see the single-file section of `reactor-build-and-check`.
+
+If `dotnet new` rejects `--packaging` or can't find `reactor-singlefile`, the installed pack predates them; `winapp new --list --template-version latest` updates it.
 
 ## Use a `.csproj` when you need …
 
@@ -65,11 +67,12 @@ produced.** Reactor works in both shapes:
 
 - **Unpackaged** — `<WindowsPackageType>None</WindowsPackageType>`, no `Package.appxmanifest`.
   `None` wins over `EnableMsixTooling`, so a project carrying both still builds unpackaged. Runs
-  from any folder, no MSIX registration. Scaffold with `dotnet new reactor` and set this property.
+  from any folder, no MSIX registration. Scaffold it with `dotnet new reactor --packaging Unpackaged`
+  (the other project templates take `--packaging` too).
 - **Packaged** — has a `Package.appxmanifest`. Either omit `WindowsPackageType` entirely (the
   default produces a packaged app) or set it to `MSIX`; pair it with `EnableMsixTooling=true` for
   the single-project MSIX tooling. Launches with package identity, which is what identity-gated
-  APIs require. This is what the `dotnet new reactor` family produces.
+  APIs require. This is what the `dotnet new reactor` family produces by default.
 
 Neither is "the" Reactor shape, and neither is signalled by one property alone. **If a project has a
 `Package.appxmanifest`, it is packaged on purpose — adding
@@ -78,13 +81,20 @@ still succeeds, so nothing surfaces the mistake.** Switch modes only when the us
 the whole property *set*, not a single flag — the `packaging` guide has both shapes in full,
 including the explicit-`MSIX` form.
 
-**After `dotnet new reactor -n <Name>`, the source you edit is `App.cs` (entry point + initial component) next to `<Name>.csproj`.** The packaged templates also scaffold MSIX packaging inputs — `Package.appxmanifest`, `app.manifest`, `Assets/`, `Properties/launchSettings.json`, `Properties/PublishProfiles/`; those are not source — leave them alone. There is no `Program.cs` and no `GlobalUsings.cs` — modify `App.cs` in place. `App.cs` has its own `using` directives at the top — see the *Required imports* section below — and that is where you add new namespaces (e.g. `using System.Linq;` when you reach for `.Select(...)`). Some templates enable implicit usings, so a namespace may already be in scope. Don't probe the `.csproj` after scaffolding unless you're adding a `PackageReference` or changing a property — `Restore succeeded.` in the scaffold stdout is the only confirmation you need.
+**After `dotnet new reactor -n <Name>`, the source you edit is `App.cs` (entry point + initial component) next to `<Name>.csproj`.** The templates also scaffold build and packaging inputs — `app.manifest`, `Assets/`, `Properties/launchSettings.json`, `Properties/PublishProfiles/`, `.vscode/`, and `Package.appxmanifest` when packaged; those are not source — leave them alone. The scaffold's `AGENTS.md` holds WinApp CLI workflow notes (`winapp ui …`, `winapp find-ui --source reactor`); it complements this skill. There is no `Program.cs` and no `GlobalUsings.cs` — modify `App.cs` in place. `App.cs` has its own `using` directives at the top — see the *Required imports* section below — and that is where you add new namespaces (e.g. `using System.Linq;` when you reach for `.Select(...)`). Some templates enable implicit usings, so a namespace may already be in scope. Don't probe the `.csproj` after scaffolding unless you're adding a `PackageReference` or changing a property — `Restore succeeded.` in the scaffold stdout is the only confirmation you need.
 
-**Scaffolded apps are packaged, so `dotnet run` launches them with MSIX package identity** — the F5 equivalent. That needs **Developer Mode on** (Settings → System → For developers) to register the loose-layout package, and a concrete architecture (the template declares `x86;x64;ARM64`; AnyCPU is rejected).
+**Scaffolded apps are packaged by default, so `dotnet run` launches them with MSIX package identity** — the F5 equivalent. That needs **Developer Mode on** (Settings → System → For developers) to register the loose-layout package, and a concrete architecture (the template declares `x86;x64;ARM64`; AnyCPU is rejected). A `--packaging Unpackaged` scaffold runs as a plain `.exe` with no package registration, so it doesn't need Developer Mode.
 
-**The scaffolded csproj ships a Debug-only ItemGroup that adds `Microsoft.UI.Reactor.Devtools` + `Reactor.DevtoolsSupport=true`.** `Properties/launchSettings.json` carries three profiles: a default **Package** profile, an **Unpackaged** profile, and an **Unpackaged, Devtools** profile. That last one passes a bare `--devtools`, which is read as `--devtools run` — the heavier session behind `mur devtools` that also starts an MCP endpoint — so don't pick it just for the dev menu. For the menu, run `dotnet run -- --devtools app` (a packaged scaffold receives arguments after `--` too) and make sure the app renders `DevtoolsMenu(...)`, e.g. in its title bar — the flag alone draws nothing. Release builds drop the devtools package and host-config switch so trim / AOT analyzers stay quiet — see the `packaging` guide for the full rationale before flipping either knob.
+**The scaffolded csproj ships a Debug-only ItemGroup that adds `Microsoft.UI.Reactor.Devtools` + `Reactor.DevtoolsSupport=true`.** That makes devtools available without turning them on. For the in-app dev menu, run `dotnet run -- --devtools app` and make sure the app renders `DevtoolsMenu(...)`, e.g. in its title bar — the flag alone draws nothing. `dotnet run` hands everything after `--` to the app, and a packaged scaffold still receives it when it launches with package identity. Keep the `app`: a bare `--devtools` is read as `--devtools run`, the heavier session behind `mur devtools` that also starts an MCP endpoint. `Properties/launchSettings.json` depends on the packaging. A packaged scaffold lists a **Package** profile first, Visual Studio's F5 default, and an **Unpackaged** profile second. `dotnet run` can't apply MSIX profiles, so it picks **Unpackaged**, but WinApp still launches the app with package identity. WinApp also supplies its own run arguments, so `dotnet run` ignores profile arguments there; pass `-- --devtools app` yourself. In Visual Studio, keep **Package**: choosing **Unpackaged** there starts the exe without identity, and it fails at startup with `REGDB_E_CLASSNOTREG`. A `--packaging Unpackaged` scaffold has an **Unpackaged** profile plus an **Unpackaged, Devtools** profile that passes `--devtools app`. Release builds drop the devtools package and host-config switch so trim / AOT analyzers stay quiet — see the `packaging` guide for the full rationale before flipping either knob.
 
-**Verify your edits with `mur check`** before declaring done. From the project directory: `mur check` (no arguments) runs `dotnet build` and emits one compressed line per diagnostic with a `→ try:` suggestion when the engine recognizes the mistake; `mur check --final` is the explicit "I am done iterating" sweep that emits the full diagnostic set including suppressed iteration-mode warnings. For anything more involved than the build/fix loop — strict-mode failures, custom diagnostic gating, MSBuild passthrough flags — load the `reactor-build-and-check` skill.
+**Build to verify your edits.** From the project directory, run
+`mur check -- -p:Platform=x64` for an x64 build, or use
+`dotnet build -p:Platform=x64` if `mur` is unavailable. Set
+`-p:Platform=ARM64` in either command to target Arm64. `mur check`
+emits one line per diagnostic with a `→ try:` suggestion when the engine
+recognizes the mistake. `mur check --final` is an optional sweep that includes
+suppressed iteration-mode warnings. For strict mode or MSBuild passthrough
+flags, load the `reactor-build-and-check` skill.
 
 ## Required imports
 
@@ -605,6 +615,5 @@ Full API index (every factory, modifier, hook, theme token, with parameter lists
 
 ## Build output
 
-`dotnet run` exits with code 1 on build failure. **Always read the output** — don't assume success. After non-trivial edits, run `mur check <path>` for one-line diagnostics with skill-file pointers (see `reactor-build-and-check`).
-
-> Remember: always pass `-p:Platform=x64` (or `ARM64`). Without it, the first build always fails.
+Read the build output after non-trivial edits. For build commands that work
+with or without `mur`, see `reactor-build-and-check`.
