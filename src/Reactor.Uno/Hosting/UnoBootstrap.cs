@@ -103,15 +103,21 @@ internal static class UnoBootstrap
         // and Uno runs the host it returns.
         builder = builder.UseAndroid();
 #else
-        builder = builder
-            .UseX11()
-            .UseLinuxFrameBuffer()
-            .UseMacOS()
-            .UseWin32();
+        builder = ReactorApp.HostBuilderOverride?.Invoke(builder) ?? UseDesktopProviders(builder);
 #endif
 
         return builder.Build();
     }
+
+#if !__WASM__ && !__IOS__ && !__ANDROID__
+    // Apart from BuildHost so a custom host doesn't need the desktop provider assemblies to be present when it is jitted.
+    [global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static IUnoPlatformHostBuilder UseDesktopProviders(IUnoPlatformHostBuilder builder) => builder
+        .UseX11()
+        .UseLinuxFrameBuffer()
+        .UseMacOS()
+        .UseWin32();
+#endif
 }
 
 /// <summary>

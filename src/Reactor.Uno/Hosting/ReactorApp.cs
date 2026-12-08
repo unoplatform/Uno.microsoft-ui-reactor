@@ -65,6 +65,13 @@ public static partial class ReactorApp
         internal set => Volatile.Write(ref _uiDispatcher, value);
     }
 
+    /// <summary>
+    /// Replaces the desktop platform providers (X11, FrameBuffer, macOS, Win32) with a custom
+    /// host, e.g. Uno's UWP CoreWindow host for Xbox. Receives the builder with the app already
+    /// set and returns the one to build. Only read by the desktop head; set it before <c>Run</c>.
+    /// </summary>
+    public static Func<Uno.UI.Hosting.IUnoPlatformHostBuilder, Uno.UI.Hosting.IUnoPlatformHostBuilder>? HostBuilderOverride { get; set; }
+
     /// <summary>Optional process-wide logger snapshotted by each host at construction.</summary>
     public static ILogger? AppLogger { get; set; }
 
