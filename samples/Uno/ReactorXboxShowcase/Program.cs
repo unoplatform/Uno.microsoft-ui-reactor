@@ -401,7 +401,8 @@ class Showcase : Component
             .Padding(30, 0).Height(72)
             .Background(lit ? accent : "#1B2444")
             .Foreground(lit ? "#0A0F1F" : "#FFFFFF")
-            .Set(b => b.BorderThickness = new Thickness(lit ? 4 : 0))
-            .Set(b => b.BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White));
+            // Constant thickness: only the brush changes, so lighting a button never moves its neighbours.
+            .Set(b => b.BorderThickness = new Thickness(4))
+            .Set(b => b.BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(lit ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Transparent));
     }
 }
