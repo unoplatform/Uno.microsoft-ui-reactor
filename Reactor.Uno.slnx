@@ -22,5 +22,6 @@
     <Project Path="samples/Uno/ReactorUnoCounter/ReactorUnoCounter.csproj" />
     <Project Path="samples/Uno/ReactorUnoShowcase/ReactorUnoShowcase.csproj" />
     <Project Path="samples/Uno/ReactorGalleryUno/ReactorGalleryUno.csproj" />
+    <Project Path="samples/Uno/ReactorXboxShowcase/ReactorXboxShowcase.csproj" />
   </Folder>
 </Solution>

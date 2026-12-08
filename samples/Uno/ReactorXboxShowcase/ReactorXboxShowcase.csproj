@@ -1,0 +1,21 @@
+<Project Sdk="Uno.Sdk">
+
+  <PropertyGroup>
+    <!-- Desktop only: this app exists to be packaged into ReactorXboxShowcase.Uwp for the Xbox showcase. -->
+    <TargetFrameworks>net10.0-desktop</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <UnoSingleProject>true</UnoSingleProject>
+
+    <ApplicationTitle>Reactor Showcase</ApplicationTitle>
+    <ApplicationId>dev.reactor.xboxshowcase</ApplicationId>
+    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+    <ApplicationVersion>1</ApplicationVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Reactor.Uno\Reactor.Uno.csproj" />
+  </ItemGroup>
+
+</Project>
