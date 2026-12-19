@@ -1,5 +1,5 @@
 # Reactor API — signatures index (generated)
-# Source of truth: Reactor.dll and Reactor.Advanced.dll public surfaces.
+# Source of truth: Microsoft.UI.Reactor.dll and Microsoft.UI.Reactor.Advanced.dll public surfaces.
 # Regenerate: `mur --regen-api`  (or build tools/Reactor.SignaturesGen — its
 #             AfterBuild target rewrites this file).
 # Format: one symbol per line. No prose. Alphabetized within each section.
@@ -42,6 +42,7 @@ Canvas(Element[] children) → CanvasElement
 Caption(string content) → TextBlockElement
 Card(Element child) → BorderElement
 CheckBox(Optional<bool?> isChecked = default, Action<bool> onIsCheckedChanged = null, string label = null) → CheckBoxElement
+CheckBox(Optional<bool?> isChecked, Action<bool> onIsCheckedChanged, Element content) → CheckBoxElement
 ColorPicker(Optional<Color> color = default, Action<Color> onColorChanged = null) → ColorPickerElement
 ComboBox(Element[] itemElements, Optional<int> selectedIndex, Action<int> onSelectedIndexChanged) → ComboBoxElement
 ComboBox(string[] items, Optional<int> selectedIndex = default, Action<int> onSelectedIndexChanged = null) → ComboBoxElement
@@ -50,11 +51,12 @@ CommandBarFlyout(Element target, AppBarItemBase[] primaryCommands = null, AppBar
 CommandHost(Command[] commands, Element child) → CommandHostElement
 Component<T, TProps>(TProps props) → ComponentElement<TProps>
 Component<T>() → ComponentElement
-ContentDialog(string title, Element content, string primaryButtonText = "OK") → ContentDialogElement
+ContentDialog(string title, Element content, string primaryButtonText = null) → ContentDialogElement
 ContentFlyout(Element content, FlyoutPlacementMode placement = FlyoutPlacementMode.Auto) → ContentFlyoutElement
 DatePicker(Optional<DateTimeOffset> date = default, Action<DateTimeOffset> onDateChanged = null) → DatePickerElement
 DevtoolsMenu(Func<IEnumerable<MenuFlyoutItemBase>> items = null, string glyph = "⚡", string toolTip = "Devtools", string automationId = null) → Element
 Display(string content) → TextBlockElement
+DropDownButton(Element content, Element flyout = null) → DropDownButtonElement
 DropDownButton(string label, Element flyout = null) → DropDownButtonElement
 Ellipse() → EllipseElement
 Empty() → Element
@@ -62,6 +64,7 @@ ErrorBoundary(Element child, Element fallback) → ErrorBoundaryElement
 ErrorBoundary(Element child, Func<Exception, Element> fallback) → ErrorBoundaryElement
 Expander(string header, Element content, Optional<bool> isExpanded = default, Action<bool> onIsExpandedChanged = null) → ExpanderElement
 Expr(Func<Element> render) → Element
+FitParent(Func<double, double, Element> render, FitParentOptions options = null) → Element
 Flex(Element[] children) → FlexElement
 Flex(FlexDirection direction, Element[] children) → FlexElement
 FlexColumn(Element[] children) → FlexElement
@@ -91,6 +94,7 @@ Heading(string content) → TextBlockElement
 Hyperlink(string text, Action onClick) → RichTextHyperlink
 Hyperlink(string text, Uri navigateUri) → RichTextHyperlink
 HyperlinkButton(Command command) → HyperlinkButtonElement
+HyperlinkButton(Element content, Uri navigateUri = null, Action onClick = null) → HyperlinkButtonElement
 HyperlinkButton(string content, Uri navigateUri = null, Action onClick = null) → HyperlinkButtonElement
 Icon(IconData data) → IconElement
 Icon(Symbol symbol) → IconElement
@@ -158,6 +162,7 @@ ProgressIndeterminate() → ProgressElement
 ProgressRing() → ProgressRingElement
 ProgressRing(double value) → ProgressRingElement
 PropertyGrid(object target, TypeRegistry registry, Action<object> onRootChanged = null) → ComponentElement<PropertyGridElement>
+RadioButton(Element content, Optional<bool> isChecked = default, Action<bool> onIsCheckedChanged = null, string groupName = null) → RadioButtonElement
 RadioButton(string label, Optional<bool> isChecked = default, Action<bool> onIsCheckedChanged = null, string groupName = null) → RadioButtonElement
 RadioButtons(string[] items, Optional<int> selectedIndex = default, Action<int> onSelectedIndexChanged = null) → RadioButtonsElement
 RadioMenuItem(string text, string groupName, bool isChecked = false, Action onClick = null, string icon = null) → RadioMenuFlyoutItemData
@@ -167,6 +172,7 @@ RefreshContainer(Element content, Action onRefreshRequested = null) → RefreshC
 RelativePanel(Element[] children) → RelativePanelElement
 RenderEachTime(Func<RenderContext, Element> render) → FuncElement
 RepeatButton(Command command) → RepeatButtonElement
+RepeatButton(Element content, Action onClick = null) → RepeatButtonElement
 RepeatButton(string label, Action onClick = null) → RepeatButtonElement
 RichEditBox(Optional<string> text = default, Action<string> onTextChanged = null) → RichEditBoxElement
 RichTextBlock(RichTextParagraph[] paragraphs) → RichTextBlockElement
@@ -179,6 +185,7 @@ SelectorBarItem(string text, string icon = null) → SelectorBarItemData
 SemanticZoom(Element zoomedInView, Element zoomedOutView) → SemanticZoomElement
 Slider(Optional<double> value = default, double min = 0, double max = 100, Action<double> onValueChanged = null) → SliderElement
 SplitButton(Command command, Element flyout = null) → SplitButtonElement
+SplitButton(Element content, Action onClick = null, Element flyout = null) → SplitButtonElement
 SplitButton(string label, Action onClick = null, Element flyout = null) → SplitButtonElement
 SplitView(Element pane = null, Element content = null) → SplitViewElement
 SubHeading(string content) → TextBlockElement
@@ -197,15 +204,19 @@ Thick(double horizontal, double vertical) → Thickness
 Thick(double left, double top, double right, double bottom) → Thickness
 Thick(double uniform) → Thickness
 ThreeStateCheckBox(Optional<bool?> checkedState = default, Action<bool?> onCheckedStateChanged = null, string label = null) → CheckBoxElement
+ThreeStateCheckBox(Optional<bool?> checkedState, Action<bool?> onCheckedStateChanged, Element content) → CheckBoxElement
+ThreeStateToggleButton(Element content, bool? checkedState = null, Action<bool?> onCheckedStateChanged = null) → ToggleButtonElement
 ThreeStateToggleButton(string label, bool? checkedState = null, Action<bool?> onCheckedStateChanged = null) → ToggleButtonElement
 TimePicker(Optional<TimeSpan> time = default, Action<TimeSpan> onTimeChanged = null) → TimePickerElement
 Title(string content) → TextBlockElement
 TitleBar(string title) → TitleBarElement
 TitleLarge(string content) → TextBlockElement
 ToggleButton(Command command, bool isChecked = false) → ToggleButtonElement
+ToggleButton(Element content, bool isChecked = false, Action<bool> onIsCheckedChanged = null) → ToggleButtonElement
 ToggleButton(string label, bool isChecked = false, Action<bool> onIsCheckedChanged = null) → ToggleButtonElement
 ToggleMenuItem(string text, bool isChecked = false, Action<bool> onIsCheckedChanged = null, string icon = null) → ToggleMenuFlyoutItemData
 ToggleSplitButton(Command command, Optional<bool> isChecked = default, Element flyout = null) → ToggleSplitButtonElement
+ToggleSplitButton(Element content, Optional<bool> isChecked = default, Action<bool> onIsCheckedChanged = null, Element flyout = null) → ToggleSplitButtonElement
 ToggleSplitButton(string label, Optional<bool> isChecked = default, Action<bool> onIsCheckedChanged = null, Element flyout = null) → ToggleSplitButtonElement
 ToggleSwitch(Optional<bool> isOn = default, Action<bool> onIsOnChanged = null, string onContent = null, string offContent = null, string header = null) → ToggleSwitchElement
 TreeNode(string content, TreeViewNodeData[] children) → TreeViewNodeData
@@ -311,7 +322,7 @@ EllipseElement.Fill(Brush brush) → EllipseElement
 EllipseElement.Set(Action<Ellipse> configure) → EllipseElement
 ExpanderElement.ContentTransitions(TransitionCollection transitions) → ExpanderElement
 ExpanderElement.Direction(ExpandDirection dir) → ExpanderElement
-ExpanderElement.HeaderTemplate(Element header) → ExpanderElement
+ExpanderElement.HeaderContent(Element header) → ExpanderElement
 ExpanderElement.IsExpandedChanged(Action<bool> handler) → ExpanderElement
 ExpanderElement.Set(Action<Expander> configure) → ExpanderElement
 FlexElement.FlexPadding(double horizontal, double vertical) → FlexElement
@@ -727,6 +738,7 @@ T.ToolTip<T>(string tip) → T
 T.ToolTip<T>(string tip, PlacementMode placement) → T
 T.ToolTipPlacement<T>(PlacementMode placement) → T
 T.ToolTipPlacementTarget<T>(ElementRef target) → T
+T.TransformOrigin<T>(float x, float y) → T
 T.Transition<T>(Transition transition, Curve curve = null) → T
 T.Translation<T>(float x, float y, float z) → T
 T.TranslationTransition<T>(Vector3Transition transition = null) → T
@@ -791,6 +803,7 @@ TemplatedListViewElement<T>.SelectionChanged<T>(Action<IReadOnlyList<T>> handler
 TemplatedListViewElement<T>.Set<T>(Action<ListView> configure) → TemplatedListViewElement<T>
 TemplatedTreeViewElement<T>.Expanding<T>(Action<T> handler) → TemplatedTreeViewElement<T>
 TemplatedTreeViewElement<T>.ItemInvoked<T>(Action<T> handler) → TemplatedTreeViewElement<T>
+TemplatedTreeViewElement<T>.Set<T>(Action<TreeView> configure) → TemplatedTreeViewElement<T>
 TextBlockElement.Bold() → TextBlockElement
 TextBlockElement.CharacterSpacing(int spacing) → TextBlockElement
 TextBlockElement.FontFamily(FontFamily family) → TextBlockElement
@@ -836,6 +849,7 @@ TitleBarElement.Content(Element content) → TitleBarElement
 TitleBarElement.HeightOption(WindowTitleBarHeight height) → TitleBarElement
 TitleBarElement.Icon(IconData icon) → TitleBarElement
 TitleBarElement.Icon(string imageUri) → TitleBarElement
+TitleBarElement.LeftHeader(Element leftHeader) → TitleBarElement
 TitleBarElement.NoIcon() → TitleBarElement
 TitleBarElement.PaneToggleButtonVisible(bool visible) → TitleBarElement
 TitleBarElement.PaneToggleRequested(Action handler) → TitleBarElement
@@ -888,6 +902,7 @@ ReactorBinding<TElement>.ReferenceList<TTarget>(Func<TElement, IReadOnlyList<Ele
 # Call from Render() / function-component body. Same order every render —
 # never inside if/for. Use the result conditionally, not the call.
 
+RenderContext.UseAnimatedValue(double target, AnimatedValueOptions options = null) → double
 RenderContext.UseAnnounce() → AnnounceHandle
 RenderContext.UseBreakpoint(Window window, double minWidth) → bool
 RenderContext.UseBreakpoint(double minWidth) → bool
@@ -1025,7 +1040,6 @@ PersistedScope { Window, Application }
 RenderErrorSource { RootRender, ComponentRender, Reconcile, Effects, Cleanup }
 TemplatedControlKind { ListView, GridView, FlipView }
 V1UnmountDisposition { CollectSelf, ContinueDefaultTraversal, SkipPool }
-BlockStatus { Loading, Loaded, Failed }
 DataSourceCapabilities { None, ServerSort, ServerFilter, ServerSearch, ServerCount, ServerSelect, Mutate, Refresh }
 FilterOperator { Equals, NotEquals, Contains, StartsWith, EndsWith, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, Between, In, IsNull, IsNotNull }
 PinPosition { None, Left, Right }
@@ -1143,6 +1157,17 @@ IconSource FallbackIconSource { get; init; }
 object Source { get; init; }
 Equals(AnimatedIconElement other) → bool
 Equals(Element other) → bool
+Equals(object obj) → bool
+GetHashCode() → int
+ToString() → string
+
+### record AnimatedValueOptions
+new()
+AnimatedValueOptions Default { get; }
+TimeSpan TimeConstant { get; init; }
+bool RespectReducedMotion { get; init; }
+double Tolerance { get; init; }
+Equals(AnimatedValueOptions other) → bool
 Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
@@ -1446,19 +1471,6 @@ Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
 
-### record CacheBlock<T>
-new(int BlockIndex, IReadOnlyList<T> Items, BlockStatus Status, string Error = null)
-BlockStatus Status { get; init; }
-IReadOnlyList<T> Items { get; init; }
-int BlockIndex { get; init; }
-string Error { get; init; }
-Deconstruct(ref int BlockIndex, ref IReadOnlyList<T> Items, ref BlockStatus Status, ref string Error) → void
-Equals(CacheBlock<T> other) → bool
-Equals(object obj) → bool
-GetHashCode() → int
-LoadingBlock(int index) → CacheBlock<T>
-ToString() → string
-
 ### class CacheDiagnosticEvent
 new(object route)
 object Route { get; }
@@ -1563,6 +1575,7 @@ ToggleIndicator() → Func<object, Element>
 new(Optional<bool?> IsChecked = default, Action<bool> OnIsCheckedChanged = null, string Label = null)
 Action<bool> OnIsCheckedChanged { get; init; }
 Action<bool?> OnCheckedStateChanged { get; init; }
+Element ContentElement { get; init; }
 Optional<bool?> IsChecked { get; init; }
 bool IsThreeState { get; init; }
 bool? CheckedState { get; init; }
@@ -1709,6 +1722,11 @@ Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
 
+### static class CommandBindings
+ControlDescriptor<TElement, TControl>.BindCommand<TElement, TControl>(Func<TElement, Command> getCommand, bool applyDescription = true) → ControlDescriptor<TElement, TControl>
+EffectiveCallback(Delegate userCallback, Command cmd) → Delegate
+Invoke(Command cmd) → void
+
 ### record CommandHostElement
 new(Command[] Commands, Element Child)
 Command[] Commands { get; init; }
@@ -1828,7 +1846,8 @@ PoolPolicy<TControl> PoolPolicy { get; init; }
 CoercingOneWay<TValue>(Func<TElement, TValue> get, Action<TControl, TValue> set, Func<TControl, TValue, bool> coercesController, IEqualityComparer<TValue> comparer = null) → ControlDescriptor<TElement, TControl>
 CollectionDiffControlled<TPayload, TItem, TKey, TDelegate>(Func<TElement, IReadOnlyList<TItem>> get, Func<TControl, IList<TItem>> getVector, Func<TItem, TKey> key, Action<TControl, TDelegate> subscribe, Func<TElement, Delegate> callbackPresent, TDelegate trampoline, Func<TPayload, bool> slotIsNull, Action<TPayload, TDelegate> setSlot, IEqualityComparer<TKey> keyComparer = null) → ControlDescriptor<TElement, TControl>
 Controlled<TValue, TArgs>(Func<TElement, Optional<TValue>> get, Action<TControl, TValue> set, Action<FrameworkElement, EventHandler<TArgs>> subscribe, Action<FrameworkElement, EventHandler<TArgs>> unsubscribe, Func<TElement, Action<TValue>> callback, Func<TControl, TValue> readBack, IEqualityComparer<TValue> comparer = null) → ControlDescriptor<TElement, TControl>
-HandCodedControlled<TPayload, TValue, TDelegate>(Func<TElement, Optional<TValue>> get, Action<TControl, TValue> set, Func<TControl, TValue> readBack, Action<TControl, TDelegate> subscribe, Func<TElement, Action<TValue>> callback, TDelegate trampoline, Func<TPayload, bool> slotIsNull, Action<TPayload, TDelegate> setSlot, IEqualityComparer<TValue> comparer = null, bool valueDiffEcho = false) → ControlDescriptor<TElement, TControl>
+ElementSlot(ElementSlotOptions<TElement, TControl> options) → ControlDescriptor<TElement, TControl>
+HandCodedControlled<TPayload, TValue, TDelegate>(Func<TElement, Optional<TValue>> get, Action<TControl, TValue> set, Func<TControl, TValue> readBack, Action<TControl, TDelegate> subscribe, Func<TElement, Action<TValue>> callback, TDelegate trampoline, Func<TPayload, bool> slotIsNull, Action<TPayload, TDelegate> setSlot, IEqualityComparer<TValue> comparer = null, bool valueDiffEcho = false, bool armOnMount = false) → ControlDescriptor<TElement, TControl>
 HandCodedEvent<TPayload, TDelegate>(Action<TControl, TDelegate> subscribe, Func<TElement, Delegate> callbackPresent, TDelegate trampoline, Func<TPayload, bool> slotIsNull, Action<TPayload, TDelegate> setSlot) → ControlDescriptor<TElement, TControl>
 Immediate<TPayload>(Func<TElement, Delegate> callbackGate, DependencyProperty observeProperty, DependencyPropertyChangedCallback observeCallback, Func<TPayload, bool> observeSlotIsNull, Action<TPayload, DependencyPropertyChangedCallback> setObserveSlot, RoutedEventHandler loadedHook) → ControlDescriptor<TElement, TControl>
 Imperative(Action<TControl, TElement> mount, Action<TControl, TElement, TElement> update) → ControlDescriptor<TElement, TControl>
@@ -1872,26 +1891,9 @@ Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
 
-### class DataPageCache<T>
-new(IDataSource<T> source, int blockSize = 50, int maxBlocks = 20)
-DataRequest CurrentState { get; }
-int BlockSize { get; }
-int CachedBlockCount { get; }
-int MaxBlocks { get; }
-int? TotalCount { get; }
-GetBlock(int blockIndex) → CacheBlock<T>
-GetBlockAsync(int blockIndex, CancellationToken cancellationToken = default) → ValueTask<CacheBlock<T>>
-GetBlockStatus(int blockIndex) → BlockStatus
-GetItem(int rowIndex) → T
-Invalidate() → void
-IsLoaded(int rowIndex) → bool
-PeekItem(int rowIndex) → T
-RequestBlock(int blockIndex) → void
-SetState(DataRequest state) → void
-event Action<int> BlockLoaded
-
 ### record DataRequest
 new()
+CultureInfo Culture { get; init; }
 IReadOnlyList<FilterDescriptor> Filters { get; init; }
 IReadOnlyList<SortDescriptor> Sort { get; init; }
 IReadOnlyList<string> Select { get; init; }
@@ -1956,15 +1958,13 @@ Unmount(UnmountContext ctx, TControl control) → void
 Update(UpdateContext ctx, TElement oldEl, TElement newEl, TControl ctrl) → void
 
 ### record DevtoolsCliOptions
-new(DevtoolsSubverb? Subverb, string ComponentName, bool VsCodeMode, int Fps, string ListOutputPath, string ScreenshotOutputPath, int? McpPort, string LogLevel, McpTransport Transport, bool UsedDeprecatedPreview, bool PreviewAndDevtoolsConflict, string ProjectIdentifier = null, bool LogsDisabled = false, int? LogsCapacityMb = null, bool EmbedRequested = false, WindowEmbedStyle EmbedStyle = WindowEmbedStyle.Child, int? EmbedHostPid = null, string EmbedValidationError = null, bool EmbedAutoEnabledVsCode = false, double? WindowWidth = null, double? WindowHeight = null, double? WindowX = null, double? WindowY = null)
+new(DevtoolsSubverb? Subverb, string ComponentName, bool VsCodeMode, int Fps, string ListOutputPath, string ScreenshotOutputPath, int? McpPort, string LogLevel, McpTransport Transport, string ProjectIdentifier = null, bool LogsDisabled = false, int? LogsCapacityMb = null, bool EmbedRequested = false, WindowEmbedStyle EmbedStyle = WindowEmbedStyle.Child, int? EmbedHostPid = null, string EmbedValidationError = null, bool EmbedAutoEnabledVsCode = false, double? WindowWidth = null, double? WindowHeight = null, double? WindowX = null, double? WindowY = null)
 DevtoolsSubverb? Subverb { get; init; }
 McpTransport Transport { get; init; }
 WindowEmbedStyle EmbedStyle { get; init; }
 bool EmbedAutoEnabledVsCode { get; init; }
 bool EmbedRequested { get; init; }
 bool LogsDisabled { get; init; }
-bool PreviewAndDevtoolsConflict { get; init; }
-bool UsedDeprecatedPreview { get; init; }
 bool VsCodeMode { get; init; }
 double? WindowHeight { get; init; }
 double? WindowWidth { get; init; }
@@ -1980,7 +1980,7 @@ string ListOutputPath { get; init; }
 string LogLevel { get; init; }
 string ProjectIdentifier { get; init; }
 string ScreenshotOutputPath { get; init; }
-Deconstruct(ref DevtoolsSubverb? Subverb, ref string ComponentName, ref bool VsCodeMode, ref int Fps, ref string ListOutputPath, ref string ScreenshotOutputPath, ref int? McpPort, ref string LogLevel, ref McpTransport Transport, ref bool UsedDeprecatedPreview, ref bool PreviewAndDevtoolsConflict, ref string ProjectIdentifier, ref bool LogsDisabled, ref int? LogsCapacityMb, ref bool EmbedRequested, ref WindowEmbedStyle EmbedStyle, ref int? EmbedHostPid, ref string EmbedValidationError, ref bool EmbedAutoEnabledVsCode, ref double? WindowWidth, ref double? WindowHeight, ref double? WindowX, ref double? WindowY) → void
+Deconstruct(ref DevtoolsSubverb? Subverb, ref string ComponentName, ref bool VsCodeMode, ref int Fps, ref string ListOutputPath, ref string ScreenshotOutputPath, ref int? McpPort, ref string LogLevel, ref McpTransport Transport, ref string ProjectIdentifier, ref bool LogsDisabled, ref int? LogsCapacityMb, ref bool EmbedRequested, ref WindowEmbedStyle EmbedStyle, ref int? EmbedHostPid, ref string EmbedValidationError, ref bool EmbedAutoEnabledVsCode, ref double? WindowWidth, ref double? WindowHeight, ref double? WindowX, ref double? WindowY) → void
 Equals(DevtoolsCliOptions other) → bool
 Equals(object obj) → bool
 GetHashCode() → int
@@ -2130,6 +2130,7 @@ ToString() → string
 
 ### record DropDownButtonElement
 new(string Label, Element Flyout = null)
+Element ContentElement { get; init; }
 Element Flyout { get; init; }
 string Label { get; init; }
 Deconstruct(ref string Label, ref Element Flyout) → void
@@ -2359,6 +2360,7 @@ Thickness? BorderInlineStart { get; init; }
 Thickness? BorderThickness { get; init; }
 Thickness? Margin { get; init; }
 Thickness? Padding { get; init; }
+Vector2? TransformOrigin { get; init; }
 Vector3? CenterPoint { get; init; }
 Vector3? Scale { get; init; }
 Vector3? Translation { get; init; }
@@ -2410,6 +2412,15 @@ FrameworkElement Current { get; }
 ### class ElementRef<T>
 T Current { get; }
 ToString() → string
+
+### class ElementSlotOptions<TElement, TControl>
+new()
+Action<TControl, object> Write { get; init; }
+Func<DependencyProperty> GetProperty { get; init; }
+Func<TControl, object> Read { get; init; }
+Func<TElement, Element> GetChild { get; init; }
+Func<TElement, IconData> GetIcon { get; init; }
+Func<TElement, string> GetText { get; init; }
 
 ### record ElementTransition
 new(Transition Transition, Curve Curve = null)
@@ -2496,7 +2507,7 @@ ToString() → string
 new(string Header, Element Content, Optional<bool> IsExpanded = default, Action<bool> OnIsExpandedChanged = null)
 Action<bool> OnIsExpandedChanged { get; init; }
 Element Content { get; init; }
-Element HeaderTemplate { get; init; }
+Element HeaderContent { get; init; }
 ExpandDirection ExpandDirection { get; init; }
 Optional<bool> IsExpanded { get; init; }
 TransitionCollection ContentTransitions { get; init; }
@@ -2588,6 +2599,18 @@ object ValueTo { get; init; }
 string Field { get; init; }
 Deconstruct(ref string Field, ref FilterOperator Operator, ref object Value, ref object ValueTo) → void
 Equals(FilterDescriptor other) → bool
+Equals(object obj) → bool
+GetHashCode() → int
+ToString() → string
+
+### record FitParentOptions
+new()
+FitParentOptions Default { get; }
+TimeSpan Debounce { get; init; }
+TimeSpan Throttle { get; init; }
+bool ScaleDuringResize { get; init; }
+bool ScopedResize { get; init; }
+Equals(FitParentOptions other) → bool
 Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
@@ -2728,6 +2751,7 @@ Func<DateTime> UtcNow { get; set; }
 TimeSpan ThrottleWindow { get; set; }
 int EnrolledCount { get; }
 Enroll(string key) → void
+OnWindowActivated(WindowActivationState state) → IReadOnlyList<string>
 RevalidateNow() → IReadOnlyList<string>
 RevalidateNowForce() → IReadOnlyList<string>
 Unenroll(string key) → void
@@ -2919,6 +2943,7 @@ new(string message)
 new(string Content, Uri NavigateUri = null, Action OnClick = null)
 Action OnClick { get; init; }
 Command Command { get; init; }
+Element ContentElement { get; init; }
 Uri NavigateUri { get; init; }
 string Content { get; init; }
 Deconstruct(ref string Content, ref Uri NavigateUri, ref Action OnClick) → void
@@ -3042,6 +3067,7 @@ ToString() → string
 ### record Imperative<TElement, TControl>
 new(Action<MountContext, TElement, TElement, TControl> Reconcile)
 Action<MountContext, TElement, TElement, TControl> Reconcile { get; init; }
+Action<UnmountContext, TControl> Unmount { get; init; }
 Deconstruct(ref Action<MountContext, TElement, TElement, TControl> Reconcile) → void
 Equals(ChildrenStrategy<TElement, TControl> other) → bool
 Equals(Imperative<TElement, TControl> other) → bool
@@ -3198,13 +3224,6 @@ Func<object, object, bool> ItemEquals { get; init; }
 Deconstruct(ref Func<TElement, IReadOnlyList<object>> GetItems, ref Func<TControl, IList<object>> GetCollection) → void
 Equals(ChildrenStrategy<TElement, TControl> other) → bool
 Equals(ItemsHost<TElement, TControl> other) → bool
-Equals(object obj) → bool
-GetHashCode() → int
-ToString() → string
-
-### record ItemsHostOptions
-new()
-Equals(ItemsHostOptions other) → bool
 Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
@@ -3809,17 +3828,6 @@ Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
 
-### record ModifiedElement
-new(Element Inner, ElementModifiers WrappedModifiers)
-Element Inner { get; init; }
-ElementModifiers WrappedModifiers { get; init; }
-Deconstruct(ref Element Inner, ref ElementModifiers WrappedModifiers) → void
-Equals(Element other) → bool
-Equals(ModifiedElement other) → bool
-Equals(object obj) → bool
-GetHashCode() → int
-ToString() → string
-
 ### class Mutation<TInput, TResult>
 Exception Error { get; }
 TResult LastResult { get; }
@@ -4164,6 +4172,7 @@ Action<TControl, IReadOnlyList<ValueTuple<UIElement, Element>>> PerChildAttached
 Action<TControl, UIElement, Element> PerChildAttached { get; init; }
 Func<TControl, UIElementCollection> GetCollection { get; init; }
 Func<TElement, IReadOnlyList<Element>> GetChildren { get; init; }
+bool PerChildAttachedReadsAttachedOnly { get; init; }
 Deconstruct(ref Func<TElement, IReadOnlyList<Element>> GetChildren, ref Func<TControl, UIElementCollection> GetCollection) → void
 Equals(ChildrenStrategy<TElement, TControl> other) → bool
 Equals(Panel<TElement, TControl> other) → bool
@@ -4201,9 +4210,6 @@ Equals(PasswordBoxElement other) → bool
 Equals(object obj) → bool
 GetHashCode() → int
 ToString() → string
-
-### static class PathDataParser
-Parse(string pathData) → Geometry
 
 ### record PathElement
 new()
@@ -4486,6 +4492,7 @@ event Action<string> EntryChanged
 ### record RadioButtonElement
 new(string Label, Optional<bool> IsChecked = default, Action<bool> OnIsCheckedChanged = null, string GroupName = null)
 Action<bool> OnIsCheckedChanged { get; init; }
+Element ContentElement { get; init; }
 Optional<bool> IsChecked { get; init; }
 string GroupName { get; init; }
 string Label { get; init; }
@@ -4666,9 +4673,7 @@ GetHashCode() → int
 ToString() → string
 
 ### static class ReactorFeatureFlags
-bool FocusRevalidation { get; set; }
 bool HighlightReconcileChanges { get; set; }
-bool UseHookBasedPaging { get; set; }
 bool WarnLayoutFootguns { get; set; }
 
 ### class ReactorHost
@@ -4723,6 +4728,15 @@ GetSource(UIElement control) → SourceLocation?
 ### class ReactorSourceTransparentAttribute
 new()
 
+### static class ReactorStrings
+Func<string, string, string> Resolver { get; set; }
+IReadOnlyDictionary<string, string> Defaults { get; }
+Format(string key, IntlAccessor intl, ReadOnlySpan<ValueTuple<string, string>> args) → string
+Format(string key, ReadOnlySpan<ValueTuple<string, string>> args) → string
+Get(string key) → string
+Get(string key, IntlAccessor intl) → string
+Get(string key, string englishDefault) → string
+
 ### static class ReactorTrace
 GetComponentControl(long componentId) → UIElement
 Subscribe(Action<ReactorEvent> onEvent, EventLevel level = EventLevel.Verbose, EventKeywords keywords = EventKeywords.All) → IDisposable
@@ -4748,8 +4762,6 @@ event EventHandler RightClick
 AppWindow AppWindow { get; }
 ReactorHost Host { get; }
 TaskbarItem TaskbarItem { get; }
-TaskbarOverlay Overlay { get; }
-TaskbarProgress Progress { get; }
 ValueTuple<double, double> Position { get; }
 Window NativeWindow { get; }
 WindowKey? Key { get; }
@@ -4764,7 +4776,6 @@ uint Dpi { get; }
 Activate() → void
 BeginDragMove() → void
 CenterOnScreen() → void
-ClearThumbnailToolbar() → void
 Close() → void
 Dispose() → void
 Hide() → void
@@ -4777,7 +4788,6 @@ SetNoActivate(bool noActivate) → void
 SetOpacity(double opacity) → void
 SetPosition(double x, double y) → void
 SetSize(double width, double height) → void
-SetThumbnailToolbar(IReadOnlyList<ThumbnailToolbarButton> buttons) → void
 Show() → void
 Update(WindowSpec next) → void
 event EventHandler Activated
@@ -4911,6 +4921,7 @@ PickFolderAsync(FolderPickerOptions options) → Task<PickFolderResult>
 PickMultipleFilesAsync(FilePickerOptions options) → Task<IReadOnlyList<PickFileResult>>
 PickMultipleFoldersAsync(FolderPickerOptions options) → Task<IReadOnlyList<PickFolderResult>>
 PickSaveFileAsync(SaveFilePickerOptions options) → Task<PickFileResult>
+UseAnimatedValue(double target, AnimatedValueOptions options = null) → double
 UseBreakpoint(Window window, double minWidth) → bool
 UseBreakpoint(double minWidth) → bool
 UseCallback(Action callback, object[] dependencies) → Action
@@ -4993,6 +5004,7 @@ long TotalRenders { get; init; }
 new(string Label, Action OnClick = null)
 Action OnClick { get; init; }
 Command Command { get; init; }
+Element ContentElement { get; init; }
 int Delay { get; init; }
 int Interval { get; init; }
 string Label { get; init; }
@@ -5496,6 +5508,7 @@ ToString() → string
 new(string Label, Action OnClick = null, Element Flyout = null)
 Action OnClick { get; init; }
 Command Command { get; init; }
+Element ContentElement { get; init; }
 Element Flyout { get; init; }
 string Label { get; init; }
 Deconstruct(ref string Label, ref Action OnClick, ref Element Flyout) → void
@@ -6045,6 +6058,7 @@ new(string Title)
 Action OnBackRequested { get; init; }
 Action OnPaneToggleRequested { get; init; }
 Element Content { get; init; }
+Element LeftHeader { get; init; }
 Element RightHeader { get; init; }
 IconData Icon { get; init; }
 WindowTitleBarHeight? HeightOption { get; init; }
@@ -6068,6 +6082,7 @@ new(string Label, bool IsChecked = false, Action<bool> OnIsCheckedChanged = null
 Action<bool> OnIsCheckedChanged { get; init; }
 Action<bool?> OnCheckedStateChanged { get; init; }
 Command Command { get; init; }
+Element ContentElement { get; init; }
 bool IsChecked { get; init; }
 bool IsThreeState { get; init; }
 bool? CheckedState { get; init; }
@@ -6097,6 +6112,7 @@ ToString() → string
 new(string Label, Optional<bool> IsChecked = default, Action<bool> OnIsCheckedChanged = null, Element Flyout = null)
 Action<bool> OnIsCheckedChanged { get; init; }
 Command Command { get; init; }
+Element ContentElement { get; init; }
 Element Flyout { get; init; }
 Optional<bool> IsChecked { get; init; }
 string Label { get; init; }
@@ -6403,6 +6419,7 @@ Brush BorderBrush { get; init; }
 Brush Foreground { get; init; }
 CornerRadius? CornerRadius { get; init; }
 Thickness? BorderThickness { get; init; }
+Vector2? TransformOrigin { get; init; }
 Vector3? CenterPoint { get; init; }
 Vector3? Scale { get; init; }
 Vector3? Translation { get; init; }
@@ -6668,9 +6685,10 @@ DockSides { None, Left, Top, Right, Bottom, All }
 DockTarget { Center, SplitLeft, SplitTop, SplitRight, SplitBottom, DockLeft, DockTop, DockRight, DockBottom }
 TabChrome { Win11, Flat, TitleBar }
 TabPosition { Top, Bottom }
+MarkdownAdmonitionType { Note, Tip, Important, Warning, Caution }
 MarkdownAlign { Default, Left, Center, Right }
-MarkdownBlockType { Doc, Quote, Ul, Ol, Li, Hr, H, Code, Html, P, Table, Thead, Tbody, Tr, Th, Td }
-MarkdownParserFlags { None, DialectCommonMark, CollapseWhitespace, PermissiveAtxHeaders, PermissiveUrlAutolinks, PermissiveEmailAutolinks, NoIndentedCodeBlocks, NoHtmlBlocks, NoHtmlSpans, NoHtml, Tables, Strikethrough, PermissiveWwwAutolinks, PermissiveAutolinks, TaskLists, DialectGitHub, LatexMathSpans, WikiLinks, Underline, HardSoftBreaks }
+MarkdownBlockType { Doc, Quote, Ul, Ol, Li, Hr, H, Code, Html, P, Table, Thead, Tbody, Tr, Th, Td, Admonition }
+MarkdownParserFlags { None, DialectCommonMark, CollapseWhitespace, PermissiveAtxHeaders, PermissiveUrlAutolinks, PermissiveEmailAutolinks, NoIndentedCodeBlocks, NoHtmlBlocks, NoHtmlSpans, NoHtml, Tables, Strikethrough, PermissiveWwwAutolinks, PermissiveAutolinks, TaskLists, LatexMathSpans, WikiLinks, Underline, HardSoftBreaks, Admonitions, DialectGitHub }
 MarkdownSpanType { Em, Strong, A, Img, Code, Del, LatexMath, LatexMathDisplay, WikiLink, U }
 MarkdownTextType { Normal, NullChar, Br, SoftBr, Entity, Code, Html, LatexMath }
 
@@ -6875,10 +6893,14 @@ ToString() → string
 ### static class Charts
 AreaChart<T>(IReadOnlyList<T> data, Func<T, double> x, Func<T, double> y) → ChartElement<T>
 BarChart<T>(IReadOnlyList<T> data, Func<T, double> x, Func<T, double> y) → ChartElement<T>
+ChartElement<T>.FitParent<T>(FitParentOptions options = null) → Element
 ForceGraph(IReadOnlyList<ForceNode> nodes, IReadOnlyList<ForceLink> links) → ForceGraphElement
+ForceGraphElement.FitParent(FitParentOptions options = null) → Element
 LineChart<T>(IReadOnlyList<T> data, Func<T, double> x, Func<T, double> y) → ChartElement<T>
 PieChart<T>(IReadOnlyList<T> data, Func<T, double> value, Func<T, string> label = null) → PieChartElement<T>
+PieChartElement<T>.FitParent<T>(FitParentOptions options = null) → Element
 TreeChart<T>(T root, Func<T, IEnumerable<T>> children, Func<T, string> label = null) → TreeChartElement<T>
+TreeChartElement<T>.FitParent<T>(FitParentOptions options = null) → Element
 WithAlternateView(Element chartElement, Element alternateView) → Element
 
 ### struct ChordArc
@@ -7160,7 +7182,6 @@ ToString() → string
 ### class DataGridState<T>
 new(IDataSource<T> source, IReadOnlyList<FieldDescriptor> columns, SelectionMode selectionMode, int blockSize = 0)
 Action<RowKey, T, T> CommitDispatcher { get; set; }
-DataPageCache<T> PageCache { get; }
 IReadOnlyList<FieldDescriptor> AllColumns { get; }
 IReadOnlyList<FieldDescriptor> Columns { get; }
 IReadOnlyList<FilterDescriptor> Filters { get; }
@@ -7169,7 +7190,7 @@ IReadOnlyList<T> LoadedItems { get; }
 IReadOnlySet<RowKey> ExpandedRows { get; }
 IReadOnlySet<RowKey> SelectedKeys { get; }
 IReadOnlySet<string> HiddenColumns { get; }
-InfiniteResource<T> HookResource { get; }
+InfiniteResource<T> RowsResource { get; }
 RowKey? AnchorKey { get; }
 RowKey? EditingRowKey { get; }
 RowKey? FocusedKey { get; }
@@ -7190,7 +7211,6 @@ int? TotalCount { get; }
 object EditingValue { get; }
 string EditingColumnName { get; }
 string SearchQuery { get; }
-string[] RowKeyCache { get; }
 BeginAsyncCommit(RowKey key, T originalItem) → void
 BeginEdit() → bool
 BeginEdit(int rowIndex, int colIndex) → bool
@@ -7245,7 +7265,6 @@ SelectAll(IReadOnlyList<RowKey> allKeys) → void
 SelectRange(RowKey from, RowKey to, IReadOnlyList<RowKey> visibleOrder) → void
 SetFilter(FilterDescriptor filter) → void
 SetFocus(int rowIndex, int colIndex) → void
-SetHookResource(InfiniteResource<T> resource) → void
 SetSearchQuery(string query) → void
 SetSelectionMode(SelectionMode mode) → void
 ShowColumn(string columnName) → void
@@ -7662,7 +7681,6 @@ DockableContent ToolWindow { get; init; }
 DockableContent ToolWindow { get; init; }
 
 ### record DockableContent
-new(string Title, Element Content = null, object Key = null, bool CanClose = false, bool CanPin = false, double? Width = null, double? Height = null, string PersistenceState = null)
 Element Content { get; init; }
 bool CanClose { get; init; }
 bool CanFloat { get; init; }
@@ -7919,6 +7937,16 @@ SetDomain(double[] domain) → LogScale
 SetRange(double[] range) → LogScale
 Ticks(int count = 10) → double[]
 
+### record MarkdownAdmonition
+Element Content { get; init; }
+Element DefaultElement { get; init; }
+MarkdownAdmonitionType Type { get; init; }
+string Title { get; init; }
+Equals(MarkdownAdmonition other) → bool
+Equals(object obj) → bool
+GetHashCode() → int
+ToString() → string
+
 ### struct MarkdownAttribute
 new(string text, MarkdownTextType[] substrTypes, int[] substrOffsets)
 Simple(string text) → MarkdownAttribute
@@ -7940,6 +7968,7 @@ Func<Element, Element> Paragraph { get; init; }
 Func<Element> ThematicBreak { get; init; }
 Func<Element[], Element> UnorderedList { get; init; }
 Func<Element[], MarkdownAlign[], Element> Table { get; init; }
+Func<MarkdownAdmonition, Element> Admonition { get; init; }
 Func<MarkdownLink, Element> LinkBuilder { get; init; }
 Func<int, Element, Element> Heading { get; init; }
 Func<int, Element[], Element> OrderedList { get; init; }

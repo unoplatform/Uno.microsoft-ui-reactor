@@ -6,7 +6,7 @@ namespace Microsoft.UI.Reactor;
 
 /// <summary>
 /// Visual taskbar progress for a top-level window. Backs
-/// <see cref="ReactorWindow.Progress"/>. (spec 036 §11.1)
+/// <see cref="TaskbarItem.Progress"/>. (spec 036 §11.1)
 /// </summary>
 /// <remarks>
 /// All writes are best-effort. The shell is the source of truth — Reactor
@@ -111,8 +111,8 @@ public sealed class TaskbarProgress
         if (taskbar is null) return;
         try
         {
-            // Quantize to 1000 units — matches WinUIEx convention and gives
-            // smooth-looking shell progress without floating-point edge cases.
+            // Quantize to 1000 units — gives smooth-looking shell progress
+            // without floating-point edge cases.
             const ulong total = 1000;
             ulong completed = (ulong)Math.Round(value * total);
             if (completed > total) completed = total;

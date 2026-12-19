@@ -48,20 +48,12 @@ public static partial class ReactorApp
         set => Volatile.Write(ref _options, value);
     }
     private static ReactorHost? _activeHost;
-    /// <summary>
-    /// Legacy alias for the host of the first window opened in this process.
-    /// (spec 036 §4.3 / §12.4)
-    /// </summary>
-    [Obsolete("Use ReactorApp.PrimaryWindow.Host or ReactorApp.Windows.")]
-    public static ReactorHost? ActiveHost
-    {
-        get => Volatile.Read(ref _activeHost);
-        internal set => Volatile.Write(ref _activeHost, value);
-    }
 
-    // Internal setter that bypasses the obsolete shim — used by ReactorHost
-    // and the Window primitive. Treated as the single source of truth for the
-    // legacy alias. Phase 4 deletes this once consumers migrate.
+    // The most recently constructed host, repointed to whichever host is rendering for the
+    // duration of its pass and cleared when a host is disposed. Process-wide consumers that
+    // have no host of their own (hot reload, charting activation, devtools) read it. The
+    // public ReactorApp.ActiveHost alias was removed before stable (spec 036 §12.4, issue
+    // #1819); apps use ReactorApp.PrimaryWindow?.Host, ReactorApp.Windows or UseWindow().
     internal static ReactorHost? ActiveHostInternal
     {
         get => Volatile.Read(ref _activeHost);
@@ -323,9 +315,11 @@ public static partial class ReactorApp
     private static RenderErrorHandler? _defaultRenderErrorHandler;
 
     /// <summary>
-    /// App-wide replacement for the built-in render-error fallback, which shows the full
-    /// exception text (type, message, stack trace). <c>null</c> (the default) keeps the
-    /// built-in fallback. (issue #1291)
+    /// App-wide replacement for the built-in render-error fallback. <c>null</c> (the default)
+    /// keeps the built-in fallback, which shows the full exception text (type, message, stack
+    /// trace) only when the app was built in Debug (or <c>&lt;ReactorRenderErrorDetails&gt;</c>
+    /// is <c>true</c>) or a debugger is attached, and a neutral "Something went wrong." message
+    /// otherwise. (issue #1291)
     /// </summary>
     /// <remarks>
     /// <para>Consulted at error time by every <see cref="Hosting.ReactorHost"/> and
@@ -388,6 +382,8 @@ public static partial class ReactorApp
     /// registers it. Throws if no such provider is found — pass the
     /// <see cref="IXamlMetadataProvider"/> instance directly if your library
     /// uses a non-standard provider type.
+    /// Reflection discovery does not preserve the provider under trimming/NativeAOT;
+    /// use the instance overload with a statically constructed provider in that case.
     /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Caller-supplied assembly's XAML metadata provider is preserved by the XAML compiler that emits it.")]
     [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Parameterless ctor invoked on a freshly-discovered IXamlMetadataProvider type.")]
@@ -409,8 +405,9 @@ public static partial class ReactorApp
     /// does nothing (returning <c>false</c>) if it does not. A pure-code control
     /// library — e.g. code-only panels with no XAML files (and therefore no
     /// compiler-generated provider) — has nothing to register and needs nothing.
-    /// Used by generated control registrations, which cannot know in advance
-    /// whether a wrapped control's assembly ships XAML.
+    /// Reflection discovery does not preserve the provider under trimming/NativeAOT.
+    /// Generated wrappers use the instance overload when a suitable provider is
+    /// visible at compile time, and this method only as a best-effort fallback.
     /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "See RegisterControlAssembly(Assembly).")]
     [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "See RegisterControlAssembly(Assembly).")]
@@ -1276,7 +1273,7 @@ public static partial class ReactorApp
     }
 
     /// <summary>
-    /// Checks the process command-line for <c>--devtools</c> or the deprecated <c>--preview</c>.
+    /// Checks the process command-line for <c>--devtools</c>.
     /// If a devtools subverb is selected, launches the corresponding flow (list, run, etc.).
     /// With <c>--vscode</c>, starts the capture server for the VS Code preview panel. Devtools
     /// dispatch requires the build-time <c>Reactor.DevtoolsSupport</c> switch.
@@ -1299,12 +1296,6 @@ public static partial class ReactorApp
     private static bool TryRunDevtoolsCore(string[] args, string title, double? width, double? height, bool fullScreen, Action<ReactorHost>? configure, Type? hostRoot = null, Func<Component>? hostRootFactory = null, Func<RenderContext, Element>? rootRenderFunc = null, bool exitOnUnavailable = false, Core.SourceLocation? rootMountSite = null)
     {
         var options = DevtoolsCliParser.Parse(args);
-
-        if (options.PreviewAndDevtoolsConflict)
-        {
-            Console.Error.WriteLine("[devtools] Error: pass either --devtools or --preview, not both.");
-            return true;
-        }
 
         if (!string.IsNullOrEmpty(options.EmbedValidationError))
         {
@@ -1431,11 +1422,15 @@ public partial class ReactorApplication : Application, IXamlMetadataProvider
 
     private IXamlMetadataProvider ReactorProvider => _reactorProvider ??= CreateReactorProvider();
 
+    // The namespace follows the project file name (Reactor.csproj); the assembly follows AssemblyName.
+    internal const string ReactorProviderTypeName = "Microsoft.UI.Reactor.Reactor_XamlTypeInfo.XamlMetaDataProvider";
+    internal const string ReactorProviderAssemblyName = "Microsoft.UI.Reactor";
+
     [DynamicDependency(DynamicallyAccessedMemberTypes.PublicConstructors,
-        "Microsoft.UI.Reactor.Reactor_XamlTypeInfo.XamlMetaDataProvider", "Reactor")]
+        ReactorProviderTypeName, ReactorProviderAssemblyName)]
     private static IXamlMetadataProvider CreateReactorProvider()
     {
-        var t = global::System.Type.GetType("Microsoft.UI.Reactor.Reactor_XamlTypeInfo.XamlMetaDataProvider, Reactor", throwOnError: false);
+        var t = global::System.Type.GetType(ReactorProviderTypeName + ", " + ReactorProviderAssemblyName, throwOnError: false);
         return t is null
             ? new Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider()
             : (IXamlMetadataProvider)global::System.Activator.CreateInstance(t)!;
@@ -1470,7 +1465,7 @@ public partial class ReactorApplication : Application, IXamlMetadataProvider
         // Reactor's own generated provider lives in the Reactor assembly; if the entry
         // assembly happens to BE Reactor (unit-test hosting), ReactorProvider already
         // covers it and we'd just be re-finding the same type.
-        if (found is not null && found.GetType().FullName != "Microsoft.UI.Reactor.Reactor_XamlTypeInfo.XamlMetaDataProvider")
+        if (found is not null && found.GetType().FullName != ReactorProviderTypeName)
             return found;
         return EmptyXamlMetadataProvider.Instance;
     }
