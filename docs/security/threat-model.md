@@ -3,11 +3,11 @@
 | | |
 |---|---|
 | **Document owner** | Chris Anderson (`andersonch@microsoft.com`) |
-| **Last updated** | 2026-05-21 |
+| **Last updated** | 2026-12-15 |
 | **Repository / commit** | `microsoft/microsoft-ui-reactor` @ `main` (`2335e75f` baseline) |
 | **Audience** | Microsoft internal security review, incoming contributors, downstream consumers performing their own threat models |
 | **Status** | Living document — update on architectural change, new trust boundary, or new external surface |
-| **Related** | [`SECURITY.md`](../../SECURITY.md) (vulnerability reporting), [`docs/specs/`](../specs/) (design specs) |
+| **Related** | [`SECURITY.md`](../../SECURITY.md) (vulnerability reporting), [Security guide](../guide/security.md) (customer-facing guidance), [`docs/specs/`](../specs/) (design specs) |
 
 ## 1. Purpose and scope
 
@@ -25,15 +25,15 @@ This document is the high-level threat model for the Microsoft.UI.Reactor framew
 
 Reactor is a managed-only C# framework for building WinUI 3 desktop apps. **It has no production network surface, no privilege boundary, no cross-machine reach, no kernel surface, and no secret handling.** It runs inside the consuming app's process at the consuming app's trust level.
 
-The only sockets the framework ever opens are two **opt-in, loopback-only, bearer-token-gated dev-time HTTP servers** (`PreviewCaptureServer`, `DevtoolsMcpServer`) plus a stdio MCP variant. These are off by default in production builds; a consuming app must explicitly pass `--preview` or `--devtools` to expose them, they bind to `127.0.0.1` only, and every request is authenticated by a 256-bit per-launch random token. The dev CLI (`mur`) is developer-invoked.
+The only sockets the framework ever opens are two **opt-in, loopback-only, bearer-token-gated dev-time HTTP servers** (`PreviewCaptureServer`, `DevtoolsMcpServer`) plus a stdio MCP variant. These are off by default in production builds; a consuming app must explicitly pass `--devtools` to expose them, they bind to `127.0.0.1` only, and every request is authenticated by a 256-bit per-launch random token. The dev CLI (`mur`) is developer-invoked.
 
 There is no auto-updater, no telemetry endpoint, no license check, no crypto stored at rest, no key management, and no PKI implementation. `System.Security.Cryptography.RandomNumberGenerator` is used exclusively to generate the per-launch bearer tokens above.
 
-The most attacker-influenced text Reactor parses in-process is CommonMark markdown (`Md4cParser`) and SVG path-data strings (`PathDataParser`). Both run inside the host app's trust level — *not* a formal trust boundary, but practical hardening (memory safety from managed code, in-tree SharpFuzz coverage) is documented in [§7](#7-attack-surfaces).
+The most attacker-influenced text Reactor parses in-process is CommonMark markdown (`Md4cParser`). It runs inside the host app's trust level — *not* a formal trust boundary, but practical hardening (memory safety from managed code, in-tree SharpFuzz coverage) is documented in [§7](#7-attack-surfaces). Path markup strings (`PathIcon`, `PathElement.PathDataString`) are handed to WinUI's own native converter rather than parsed by Reactor ([§7.5](#75-path-markup)).
 
 ## 3. What Reactor is, in one paragraph
 
-Reactor is a React-style declarative virtual-element-tree reconciler that targets the Windows App SDK / WinUI 3. The framework projects from a developer's element tree onto real WinUI XAML controls (`TextBlock`, `Button`, `NavigationView`, etc.) — it does not paint its own pixels, does not implement its own input pipeline, and does not bundle its own runtime. Distribution is GitHub-public-NuGet only: one framework package (`Microsoft.UI.Reactor`), one template package, and a "skill kit" zip wrapper around a framework-dependent `mur.exe` developer CLI. Status: **experimental**, MIT-licensed, no committed GA date as of this writing.
+Reactor is a React-style declarative virtual-element-tree reconciler that targets the Windows App SDK / WinUI 3. The framework projects from a developer's element tree onto real WinUI XAML controls (`TextBlock`, `Button`, `NavigationView`, etc.) — it does not paint its own pixels, does not implement its own input pipeline, and does not bundle its own runtime. Distribution is GitHub-public-NuGet only: the framework packages (`Microsoft.UI.Reactor` plus the optional `Advanced` and `Devtools` packages) on NuGet.org, and on each GitHub release those packages plus a "skill kit" zip wrapper around a framework-dependent `mur.exe` developer CLI and the Visual Studio extension (`Reactor.VsExtension.vsix`). The OneBranch official pipeline builds and signs all of them but publishes only the packages, to NuGet.org. A maintainer attaches its signed files to the GitHub release with `tools/Publish-GitHubRelease.ps1`. Status: **experimental**, MIT-licensed, no committed GA date as of this writing.
 
 ## 4. Deployment model
 
@@ -46,13 +46,14 @@ Developer machine
 |  |  Process: user-mode, host's trust level                  |  |
 |  |                                                          |  |
 |  |  +-----------------+   +-------------------------------+ |  |
-|  |  | Reactor.dll     |   | WinUI 3 controls (WindowsApp  | |  |
-|  |  | + Analyzers.dll |-->| SDK 2.0.1)                    | |  |
-|  |  | + Localization  |   | - keyboard / IME / paste      | |  |
-|  |  |   .Generator    |   | - accessibility / TextBox     | |  |
-|  |  +-----------------+   | - font/glyph rendering        | |  |
-|  |          |             +-------------------------------+ |  |
-|  |          |  (--preview / --devtools, opt-in)             |  |
+|  |  | Microsoft.UI.   |   | WinUI 3 controls (WindowsApp  | |  |
+|  |  |  Reactor.dll    |   | SDK 2.0.1)                    | |  |
+|  |  | + Analyzers.dll |-->| - keyboard / IME / paste      | |  |
+|  |  | + Localization  |   | - accessibility / TextBox     | |  |
+|  |  |   .Generator    |   | - font/glyph rendering        | |  |
+|  |  +-----------------+   +-------------------------------+ |  |
+|  |          |                                               |  |
+|  |          |  (--devtools, opt-in)                         |  |
 |  |          v                                                |  |
 |  |  +----------------------------------------------------+  |  |
 |  |  | PreviewCaptureServer  |  DevtoolsMcpServer         |  |  |
@@ -73,19 +74,21 @@ Developer machine
 
 Three things to notice:
 
-1. **Reactor.dll runs inside the consuming app's process.** It has no separate process, no service, no daemon.
-2. The dev-time HTTP servers and the `mur` CLI are *not* shipped to end users. They are developer-loop tooling; in a production app build the developer simply doesn't pass `--preview` / `--devtools` and the servers never instantiate.
+1. **Microsoft.UI.Reactor.dll runs inside the consuming app's process.** It has no separate process, no service, no daemon.
+2. The dev-time HTTP servers and the `mur` CLI are *not* shipped to end users. They are developer-loop tooling; in a production app build the developer simply doesn't pass `--devtools` and the servers never instantiate.
 3. There is no arrow leaving the box. **There is no Reactor process that talks to the network or to another machine.**
 
 ### 4.1 Artifacts produced
 
 | Artifact | Format | Native code? | Signed? | Notes |
 |---|---|---|---|---|
-| `Microsoft.UI.Reactor.<v>.nupkg` | NuGet, MSIL only | No | Not yet (tracked separately) | Framework |
-| `Microsoft.UI.Reactor.<v>.snupkg` | Symbols | No | n/a | |
-| `reactor-skill-kit-<v>.zip` | Zip | No (mur.exe is framework-dependent .NET 10) | Not yet | Contains `bin/{x64,arm64}/mur.exe`, `install-skill-kit.ps1` |
+| `Microsoft.UI.Reactor.<v>.nupkg` | NuGet, MSIL only | No | Yes: Authenticode-signed DLLs and a NuGet package signature, from the OneBranch official build | Framework. Published to NuGet.org and attached to the GitHub release. |
+| `Microsoft.UI.Reactor.Advanced.<v>.nupkg`, `Microsoft.UI.Reactor.Devtools.<v>.nupkg` | NuGet, MSIL only | No | Yes, same as the framework package | Optional packages, versioned with the framework. Published to NuGet.org and attached to the GitHub release. |
+| `*.snupkg` | Symbols | No | n/a | Pushed to NuGet.org's symbol server with the packages. Not attached to the GitHub release. |
+| `reactor-skill-kit-<v>.zip` | Zip | No (mur.exe is framework-dependent .NET 10) | Partly: the `mur` `.exe`/`.dll` files and `install-skill-kit.ps1` are Authenticode-signed by the OneBranch official build. The skill markdown (`SKILL.md`, `skills/`), `mur`'s `.deps.json`/`.runtimeconfig.json`, and the zip itself are not. | Contains `bin/{x64,arm64}/mur.exe`, `install-skill-kit.ps1`, and the agent skills. Attached to the GitHub release. |
+| `Reactor.VsExtension.vsix` | VSIX (OPC package), MSIL only (net472) | No | Yes: the VSIX package signature and an Authenticode-signed `Reactor.VsExtension.dll`, from the OneBranch official build's `vsix` job. The other DLLs inside come from Microsoft NuGet packages and carry their own Microsoft signatures; the build fails if any DLL in the VSIX isn't validly signed by Microsoft. | The Visual Studio 2026 extension. Attached to the GitHub release. Not on the Visual Studio Marketplace. |
 
-No MSI, no MSIX, no Appx, no Authenticode-signed bundle. **Codesigning of NuGet and `mur.exe` is a known compliance gap** — tracked under the BinSkim/SDL stream, not in this threat model.
+No MSI, no MSIX, no Appx. Signing happens only in the OneBranch official pipeline (`build/pipelines/OneBranch.Official.Reactor.yml`). The GitHub release gets the packages, skill kit and VSIX from that pipeline's run through `tools/Publish-GitHubRelease.ps1`, which checks every signature before attaching anything. GitHub Actions builds are unsigned and never published. Releases created before this change carry unsigned assets built by GitHub Actions (see [§11](#11-known-open-items--questions-for-internal-security-review)).
 
 ### 4.2 What the framework does NOT do
 
@@ -106,7 +109,7 @@ These are facts about the shipped framework. Each was verified during the 2026-0
 | Consuming-app process integrity | Host EXE memory | Same process, same user | Same as any in-process library defect — code execution at host's trust level |
 | Dev-time loopback ports (preview / devtools) | Localhost, kernel-owned port table | Same-user processes that can read the lockfile or stdout banner | Read of preview frames; remote-control of the developer's running app window (focus steal, component switch, MCP tool invocation) |
 | Per-launch bearer tokens | Process memory + per-user tempdir lockfile + dev stdout | Same-user, same-machine | Same as above — token *is* the dev surface's auth |
-| Source-ported OSS (Yoga, md4c, D3) | Repo source, compiled into Reactor.dll | Anyone who can submit a PR | Smuggled defect in a parser — runs at consuming-app trust level |
+| Source-ported OSS (Yoga, md4c, D3) | Repo source, compiled into Microsoft.UI.Reactor.dll | Anyone who can submit a PR | Smuggled defect in a parser — runs at consuming-app trust level |
 
 **There are no cross-user assets, no remote credentials, no Azure resources, and no end-user PII handled by the framework.**
 
@@ -135,7 +138,7 @@ Crossing requires:
 | Client | An AI agent harness (Claude Code, Copilot CLI, etc.) running same-user |
 | Server | Same user, in-process inside developer's app |
 
-Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) with per-launch 256-bit bearer token, 1 MiB body cap, 16-way dispatch gate, 10 s I/O timeouts. The stdio variant inherits its trust from the parent-process pipe (the parent that spawned `mur` is by definition same-user same-machine and already trusted with the child's stdin/stdout).
+Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) with per-launch 256-bit bearer token, 1 MiB body cap, 16-way dispatch gate, 10–15 s I/O timeouts. The stdio variant inherits its trust from the parent-process pipe (the parent that spawned `mur` is by definition same-user same-machine and already trusted with the child's stdin/stdout).
 
 **There is no third trust boundary.** No remote endpoint, no privilege transition, no AppContainer crossing, no user-mode ↔ kernel-mode transition. The framework runs entirely at the host app's trust level.
 
@@ -143,14 +146,14 @@ Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) wit
 
 ### 7.1 Preview capture server
 
-**File:** `src/Reactor/Hosting/PreviewCaptureServer.cs`
-**Activation:** opt-in via `--preview` flag on the consuming app or via `mur preview`.
+**File:** `src/Reactor.Devtools/PreviewCaptureServer.cs`
+**Activation:** opt-in via `--devtools run` with `--vscode` (how the VS Code extension and the docs screenshot pipeline launch it) or with `--embed`, which turns `--vscode` on (how the Visual Studio embedded preview launches it).
 **Surface:** loopback HTTP listener at `http://127.0.0.1:<random port>`.
 
 **Endpoints:**
 
 - `GET /frame` — returns the latest JPEG-encoded screenshot of the WinUI window (captured via `PrintWindow`).
-- `GET /status` — fps/port introspection.
+- `GET /status` — fps/port introspection, plus `renderError`: the source, component name, exception type and message of the first render error that replaced content since the last component switch (no stack trace). This includes errors whose text an app's `RenderErrorHandler` keeps off screen; like every endpoint here it needs the per-launch bearer token on loopback.
 - `GET /components` — list of registered preview components.
 - `POST /focus` — brings the developer's app window to foreground.
 - `POST /preview` — switches the previewed component by name.
@@ -183,7 +186,7 @@ Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) wit
 
 **Endpoints:** JSON-RPC 2.0 `tools/list` and `tools/call` over `/mcp`. Tools are AI-agent affordances: inspect the running element tree, dispatch synthetic input, request screenshots, etc. (See `src/Reactor/Hosting/Devtools/Tools/` for the inventory.)
 
-**Mitigations:** identical shape to [§7.1](#71-preview-capture-server) — per-launch bearer (line 80), 1 MiB body cap (`MaxRequestBodyBytes` line 55), 16-way dispatch gate (line 43), 10 s I/O timeouts (lines 115–122), loopback bind (line 84). Plus:
+**Mitigations:** identical shape to [§7.1](#71-preview-capture-server) — per-launch bearer (`GenerateToken`, `BearerMatches`), 1 MiB body cap (`MaxRequestBodyBytes`), 16-way dispatch gate (`_dispatchGate`), 10–15 s I/O timeouts (`ConfigureTimeouts`), loopback bind (`LoopbackHttpListener.Start`). Plus:
 
 - **Single-instance lockfile** per project (`LockfileRegistry.PathFor(projectIdentifier)` — per-user tempdir) prevents two dev sessions racing on the same MCP endpoint and provides the channel by which the bearer token reaches the client (`IsAnotherSessionActive` lines 94–106).
 - **Port TOCTOU** handled as in §7.1: an unpinned port is bound with bind-and-retry, and the endpoint (banner, `devtools-ready` line, lockfile) is announced only after the bind. A port pinned with `--mcp-port` is never moved; if another process holds it, `Start` throws `LoopbackPortUnavailableException` and the app exits with code 43.
@@ -209,7 +212,7 @@ Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) wit
 - **No network activity.** No download, no fetch, no upgrade probe. Everything operates on already-extracted local files.
 - **No elevation.** Modifies user-scope PATH; no `Start-Process -Verb RunAs`, no scheduled task install, no Start menu / Taskbar / Recommended-Pinned modification.
 
-**Residual risk:** standard PowerShell-script-from-the-internet risk applies — the developer must trust the source they downloaded the kit from. Authenticode signing of the zip would mitigate; tracked separately under the SDL signing workstream.
+**Residual risk:** standard PowerShell-script-from-the-internet risk applies — the developer must trust the source they downloaded the kit from. In kits attached by the OneBranch pipeline, `install-skill-kit.ps1` and the `mur` `.exe`/`.dll` files are Authenticode-signed, so changes to them show up in `Get-AuthenticodeSignature`. The skill markdown, `mur`'s `.deps.json`/`.runtimeconfig.json`, any added file, and the zip itself are unsigned, so tampering with those isn't detectable. Kits attached to releases made before that change are entirely unsigned.
 
 ### 7.4 Markdown rendering
 
@@ -228,14 +231,14 @@ Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) wit
 - A logic defect in `Md4cParser` could cause infinite loop / OOM on adversarial input. Mitigation today: ~2,200 xUnit tests including 543 Yoga-style fixture cases and the upstream md4c spec tests. Mitigation in flight: a SharpFuzz harness (`tests/Reactor.Fuzz/`) covers `MarkdownHtml.Render` on every PR via the `fuzz-smoke` CI job and is being onboarded for continuous fuzzing.
 - Markdown is rendered into the consuming-app's tree; the consuming app decides whether to display attacker-influenced markdown at all. **The threat is the consuming app's choice to render untrusted markdown, not the framework's. Reactor's job is to make the default rendering safe.**
 
-### 7.5 SVG path data parser
+### 7.5 Path markup
 
-**File:** `src/Reactor/Core/PathDataParser.cs`.
-**Activation:** chart authors pass SVG-mini-language path strings.
+**File:** `src/Reactor/Core/PathMarkup.cs`.
+**Activation:** app or chart code passes SVG/XAML path markup (`PathIcon(...)`, `PathElement.PathDataString`, `D3Path(...)`).
 
-**Mitigations:** pure managed code; bounds-checked indexing via `Span<char>`; no unsafe memory access. Same SharpFuzz follow-up applies.
+**Mitigations:** Reactor does not parse path markup. The string goes to WinUI's native path-markup converter through `XamlBindingHelper.ConvertValue(typeof(Geometry), ...)`, the same converter a XAML `Data="..."` attribute uses. It is never spliced into a XAML document, so it cannot inject markup (earlier `XamlReader.Load` call sites interpolated path icon data into XAML unescaped). Data-driven markup the converter rejects (`PathElement.PathDataString`, D3 paths) is not drawn and logs a `DiagnosticLog` warning; author-written `PathIcon` markup throws, as XAML would.
 
-**Residual risk:** same as §7.4 — malformed input could provoke an infinite loop or pathological allocation. Not a trust boundary; runs at host trust level.
+**Residual risk:** defects in the platform converter belong to WinUI. Not a trust boundary; runs at host trust level.
 
 ### 7.6 `mur` CLI
 
@@ -279,6 +282,23 @@ Same shape as Boundary A: loopback-only HTTP (`http://127.0.0.1:<port>/mcp`) wit
 - An element **key** can be data-derived (for example a list keyed by an email address). In diagnostics mode it is readable by any same-user XamlDiagnostics client, just as it is visible in-process. Keys that are user data should not be inspected on shared machines.
 - `-p:ReactorDiagnostics=true` in a Release build embeds the source-map tables (relative names and lines, plus the absolute project directory used to relativize) in the binary. Do not distribute a build made with it.
 
+### 7.8 Built-in render-error fallback
+
+**Files:** `src/Reactor/Core/ErrorFallback.cs`, `RenderErrorDispatch.cs`; `src/Reactor/Hosting/ReactorFeatures.cs`; `build/Reactor.targets` (`$(ReactorRenderErrorDetails)`); `src/Reactor.Advanced/Controls/DataGrid/DataGridComponent.cs` (`RenderDefaultError`).
+**Behavior:** when a render throws outside an `ErrorBoundary` and the app has no `RenderErrorHandler` (or the handler returns `null`), Reactor draws its own fallback. The detailed form shows `Exception.ToString()`: type, message, stack trace and inner exceptions, which can carry paths, server or account names and data. The DataGrid's default load-error placeholder (it has no app-supplied template) follows the same rule for the exception type and message.
+**Activation of the detailed form:** the `Reactor.RenderErrorDetails` feature switch, which `$(ReactorRenderErrorDetails)` defaults on in the app's Debug configuration and off otherwise (an explicit value wins), or an attached debugger. Otherwise the fallback is the neutral "Something went wrong." The `--devtools run` preview forces the detailed form on.
+
+**Mitigations:**
+
+- A Release build shows no exception text unless a debugger is attached. With `Trim="true"` a trimmed / Native AOT Release publish folds the switch to off.
+- A configured `RenderErrorHandler` replaces the fallback; if it throws, the result is the neutral message, never the detailed form.
+- `RenderErrorFallbackCallSiteTests` pins, from IL, that only the two gated dispatch methods build the detailed form and that only the devtools preview calls the override seam.
+
+**Residual risk:**
+
+- A Debug build, or a Release build made with `-p:ReactorRenderErrorDetails=true`, shows exception text to whoever uses it. Do not distribute either.
+- The exception is logged only when the app configures `ReactorApp.AppLogger` or a host logger; the ETW `RenderError` event carries the exception type, not the message.
+
 ## 8. Threat enumeration against the internal security-review intake
 
 The Microsoft-internal security-review intake form gave succinct answers about Reactor's security posture. This section expands each answer with evidence:
@@ -289,7 +309,7 @@ The Microsoft-internal security-review intake form gave succinct answers about R
 | "CLI/debug tooling runs as developer-invoked user-mode process" | Manifest review of `mur.exe`, install script behavior | No elevation, no scheduled-task install. |
 | "CLI can talk to app as a debugging tool using MCP protocol over HTTP, domain-validated for localhost, with token auth" | `PreviewCaptureServer.cs`, `DevtoolsMcpServer.cs` | Listener prefix bound to `http://127.0.0.1:<port>/`; Host header allow-list at `IsAllowedHost`; bearer constant-time compare at `BearerMatches`. |
 | "No outbound network communication beyond the above" | Repo-wide grep | Only `System.Net.*` usage in `src/Reactor/` is the two `HttpListener` servers above and an `HttpClient` *in CLI Docs subsystem* that targets `127.0.0.1:<port>` of a preview server `mur` itself spawned. |
-| "No unsupported or third-party components" | `ThirdPartyNoticeText.txt`, `Directory.Build.props`, `nuget.config` | Six Microsoft.* / MIT NuGet deps; three source-ported MIT/ISC OSS components (Yoga, md4c, D3); no checked-in `.nupkg` binaries; `nuget.config` clears inherited feeds. |
+| "No unsupported or third-party components" | `ThirdPartyNoticeText.txt`, `Directory.Build.props`, `nuget.config` | Six Microsoft.* / MIT NuGet deps; four source-ported MIT/ISC OSS components (Yoga, md4c, D3, WinUIEx window hosting); no checked-in `.nupkg` binaries; `nuget.config` clears inherited feeds. |
 | "No prior threat models / security reviews" | Repo audit | This document is the first formal one. README references a 275-finding internal code review — engineering review, not a threat model. |
 
 ## 9. Out-of-scope non-surfaces (with rationale)
@@ -310,16 +330,16 @@ Microsoft's internal Security Assessment policy lists six trust-boundary trigger
 | Channel | Risk | Mitigation |
 |---|---|---|
 | `nuget.org` for direct & transitive deps | Compromise of upstream feed → poisoned dep gets pulled at restore | `nuget.config` clears inherited feeds and pins to `nuget.org` + `local-nupkgs/`. Dependabot enabled (`.github/dependabot.yml`). CI `vulnerable-packages` job runs [`dotnet list package --vulnerable`](https://learn.microsoft.com/dotnet/core/tools/dotnet-list-package) on every PR and fails on High/Critical findings. |
-| Source-ported OSS (Yoga / md4c / D3) | Upstream defect ported in by hand without notice | `ThirdPartyNoticeText.txt` lists each; `cgmanifest.json` registers them with Component Governance so upstream advisories surface internally. |
-| GitHub repo → NuGet publish | Compromised CI builds malicious package | `.github/workflows/release.yml` builds in `windows-latest` runner; BinSkim (PR #365) and CodeQL provide additional verification before publish. |
+| Source-ported OSS (Yoga / md4c / D3 / WinUIEx) | Upstream defect ported in by hand without notice | `ThirdPartyNoticeText.txt` lists each; `cgmanifest.json` registers them with Component Governance so upstream advisories surface internally. |
+| GitHub repo → NuGet publish | Compromised CI builds malicious package | The OneBranch official pipeline builds, signs, and publishes the packages to nuget.org behind an approval-gated release stage. It holds no GitHub credential. A maintainer then runs `tools/Publish-GitHubRelease.ps1` with their own `az` and `gh` logins. It only accepts a succeeded run of that pipeline for the tag, built from the tag's commit with the version parameter left as `auto`, whose approval-gated nuget.org publish stage succeeded. It refuses any file that isn't Microsoft-signed (NuGet author signature, a VSIX package signature that covers every part and has a trusted code-signing certificate chain, and Authenticode on every `.dll`/`.exe` and the kit's scripts, each with the certificate organization exactly `Microsoft Corporation`; checks in `tools/SignatureChecks.ps1`, which the OneBranch VSIX job also runs). No folder inside a package is exempt. The script only creates a draft, and the release owner publishes it after review. `.github/workflows/release.yml` has a read-only token, builds unsigned validation copies that stay workflow artifacts, and uses only GitHub-published actions. BinSkim (PR #365) and CodeQL provide additional verification. |
 | `GitHub.Copilot.SDK 1.0.22` transitive | Ships a third-party native `copilot.exe` runtime bundle (`runtimes/<rid>/native/`), downloaded at build time from the github/copilot-cli GitHub releases and SHA-256-verified against the release's `SHA256SUMS.txt`, without Control Flow Guard | Known; tracked under the BinSkim follow-up. Not Reactor-authored. The binary is only present in the `mur` CLI publish artifact, not in the framework NuGet. |
-| Developer-downloaded skill-kit zip | Tampering between Microsoft and developer | Authenticode signing of the zip is a known compliance gap; tracked under the SDL signing workstream. |
+| Developer-downloaded skill-kit zip | Tampering between Microsoft and developer | The kit on each GitHub release comes from the OneBranch official build, with Authenticode-signed `mur` binaries and installer script. The skill markdown, `mur`'s JSON config files and the zip container are unsigned (see [§7.3](#73-skill-kit-installer)). |
 
 ## 11. Known open items / questions for internal security review
 
-1. **Authenticode codesigning** of the NuGet package and `mur.exe` is not yet wired into `release.yml`. Recommendation needed on the signing posture for an experimental public NuGet (Microsoft Trusted Signing? per-release manual signing? defer until first stable?).
+1. **Unsigned assets on earlier releases (accepted).** New GitHub releases carry only files the OneBranch official pipeline signed, including a signed `Reactor.VsExtension.vsix`, attached by `tools/Publish-GitHubRelease.ps1` after it verifies them. Releases up to and including v0.1.0-preview.18 keep their unsigned `.nupkg`, `.snupkg`, `reactor-skill-kit-<v>.zip` and `Reactor.VsExtension.vsix` assets built by GitHub Actions. That is a deliberate decision: those assets stay as published and won't be removed.
 2. **`copilot.exe` BinSkim findings** (BA2008, no CFG) are upstream from `GitHub.Copilot.SDK`. Now scoped out of the BinSkim scan via the `runtimes/<rid>/native/` exclude in `release.yml`. Open question: should we also escalate upstream to the Copilot SDK team for a hardened build?
-3. **Continuous fuzzing.** A SharpFuzz harness for `MarkdownHtml.Render` / `Md4cParser` and `PathDataParser` is in-tree (`tests/Reactor.Fuzz/`) with a smoke-test CI gate. Onboarding to a continuous-fuzzing service is the planned next step; open question is whether onboarding is required for the *experimental* release or can be deferred to first GA.
+3. **Continuous fuzzing.** A SharpFuzz harness for `MarkdownHtml.Render` / `Md4cParser` is in-tree (`tests/Reactor.Fuzz/`) with a smoke-test CI gate. Onboarding to a continuous-fuzzing service is the planned next step; open question is whether onboarding is required for the *experimental* release or can be deferred to first GA.
 4. **Devtools MCP authorization model.** Today: bearer token, full-tool access. Open question is whether the same-user-same-machine threat model below it (single-developer-machine, AI agent driving their own running app) needs anything beyond bearer auth (e.g., per-tool capability tokens) before broader adoption.
 5. **Scope-down sign-off.** Confirm that Reactor's runtime profile — no production network surface, no privilege transition — places it outside the in-depth-review trigger criteria and that any future surface change requires this document to be re-reviewed.
 
@@ -328,14 +348,17 @@ Microsoft's internal Security Assessment policy lists six trust-boundary trigger
 - [`README.md`](../../README.md) — high-level framing, experimental status note
 - [`AGENTS.md`](../../AGENTS.md) — repo conventions, test tiers, AOT posture
 - [`SECURITY.md`](../../SECURITY.md) — Microsoft vulnerability reporting policy
-- [`ThirdPartyNoticeText.txt`](../../ThirdPartyNoticeText.txt) — OSS attributions for Yoga / md4c / D3 and NuGet deps
-- [`src/Reactor/Hosting/PreviewCaptureServer.cs`](../../src/Reactor/Hosting/PreviewCaptureServer.cs) — dev preview server
-- [`src/Reactor/Hosting/Devtools/DevtoolsMcpServer.cs`](../../src/Reactor/Hosting/Devtools/DevtoolsMcpServer.cs) — devtools MCP server
+- [`ThirdPartyNoticeText.txt`](../../ThirdPartyNoticeText.txt) — OSS attributions for Yoga / md4c / D3 / WinUIEx and NuGet deps
+- [`src/Reactor.Devtools/PreviewCaptureServer.cs`](../../src/Reactor.Devtools/PreviewCaptureServer.cs) — dev preview server
+- [`src/Reactor.Devtools/DevtoolsMcpServer.cs`](../../src/Reactor.Devtools/DevtoolsMcpServer.cs) — devtools MCP server
 - [`src/Reactor.Advanced/Markdown/MarkdownBuilder.cs`](../../src/Reactor.Advanced/Markdown/MarkdownBuilder.cs) — native `Markdown()` renderer + URL allow-list (`IsSafeUri`)
 - [`tests/Reactor.Markdown.TestRenderer/MarkdownHtml.cs`](../../tests/Reactor.Markdown.TestRenderer/MarkdownHtml.cs) — test-only CommonMark/spec HTML renderer + URL sanitizer
 - [`tools/install-skill-kit.ps1`](../../tools/install-skill-kit.ps1) — installer with guard-rails
+- [`tools/Publish-GitHubRelease.ps1`](../../tools/Publish-GitHubRelease.ps1) — creates the draft GitHub release from the OneBranch official run's signed files after verifying them
+- [`tools/SignatureChecks.ps1`](../../tools/SignatureChecks.ps1) — Microsoft signature checks shared by that script and the OneBranch VSIX job
+- [`tools/ReleaseChecks.ps1`](../../tools/ReleaseChecks.ps1) — release version guard and package checks shared by the OneBranch build and `release.yml`
 - [`tests/Reactor.Tests/Markdown/SanitizeUrlTests.cs`](../../tests/Reactor.Tests/Markdown/SanitizeUrlTests.cs) — URL-sanitizer regression tests
-- [`tests/Reactor.Fuzz/`](../../tests/Reactor.Fuzz/) — SharpFuzz harnesses for `MarkdownHtml.Render` and `PathDataParser.ParseTokens`
+- [`tests/Reactor.Fuzz/`](../../tests/Reactor.Fuzz/) — SharpFuzz harness for `MarkdownHtml.Render`
 
 ## 13. Change log
 
@@ -343,3 +366,7 @@ Microsoft's internal Security Assessment policy lists six trust-boundary trigger
 |---|---|---|
 | 2026-05-21 | Chris Anderson | Initial draft for internal security-review intake. Captures runtime baseline at commit `2335e75f`. |
 | 2026-10-02 | Copilot (for the WinUI DevTools effort) | §7.7: inspector diagnostics published on controls (`ReactorSource`); XAML source-info parity (gating, relative paths). |
+| 2026-11-19 | Copilot | §2, §7.5, §11, §12: `PathDataParser` removed; path markup goes to WinUI's native converter instead of `XamlReader`/Reactor parsing; its fuzz target is gone. |
+| 2026-12-14 | Copilot | §7.8: built-in render-error fallback and the DataGrid's default load-error placeholder show exception details only in Debug builds (`$(ReactorRenderErrorDetails)`) or under a debugger (issue #1291). |
+| 2026-12-14 | Copilot | §6.2, §7.2: I/O timeouts are 10–15 s; §7.2 cites members instead of line numbers. Header links the customer-facing [Security guide](../guide/security.md). |
+| 2026-12-15 | Copilot | §3, §4, §7.3, §10, §11, §12: GitHub releases carry only the OneBranch official build's signed files, attached by `tools/Publish-GitHubRelease.ps1` after it checks the run and every signature; GitHub Actions publishes nothing and uses no third-party action in `release.yml`; the VSIX is built and signed in OneBranch (issues #1865, #599). |

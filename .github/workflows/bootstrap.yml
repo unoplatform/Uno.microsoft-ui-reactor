@@ -76,9 +76,9 @@ jobs:
 
       # NOTE: deliberately *not* running actions/setup-dotnet here. We want
       # bootstrap.ps1 to detect the SDK situation on the runner and, if
-      # necessary, winget-install .NET 10 itself. If the runner image
-      # already has 10.x the install branch is a silent no-op and we
-      # still exercise the rest of the pipeline.
+      # necessary, winget-install the .NET 11 SDK and .NET 10 runtime itself.
+      # If the runner image already has them the install branches are silent
+      # no-ops and we still exercise the rest of the pipeline.
 
       - name: Pre-flight — show toolchain baseline
         shell: pwsh
@@ -115,6 +115,10 @@ jobs:
 
       - name: Run bootstrap.ps1 (non-interactive)
         shell: pwsh
+        # Exercise the developer's real runtime payload, including Copilot's
+        # dot-files. Other CI jobs keep the download disabled (issue #1507).
+        env:
+          CopilotSkipCliDownload: 'false'
         run: |
           ./bootstrap.ps1 -InstallWinAppSdk -SkipPlugin
           if ($LASTEXITCODE -ne 0) { throw "bootstrap.ps1 exited $LASTEXITCODE" }
@@ -195,6 +199,19 @@ jobs:
           if ($cliPkgs.Count -eq 0) { throw "No Microsoft.UI.Reactor.Cli.*.nupkg found in local-nupkgs/" }
           Write-Host "  [ok] CLI tool nupkg: $($cliPkgs[0].Name)"
 
+      # The Copilot runtime ships dot-files (e.g. plugins/*/.release-target).
+      # NuGet drops them unless Reactor.Cli sets NoDefaultExcludes (issue #1507).
+      - name: Verify Copilot runtime and its dot-files are packaged
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem local-nupkgs -Filter 'Microsoft.UI.Reactor.Cli.*.nupkg' | Select-Object -First 1
+          $zip = [IO.Compression.ZipFile]::OpenRead($pkg.FullName)
+          try { $native = @($zip.Entries.FullName -match '/runtimes/[^/]+/native/') } finally { $zip.Dispose() }
+          if (-not ($native -match '/copilot\.exe$')) { throw 'copilot.exe is not in the mur package (was the download skipped?)' }
+          $dotFiles = @($native -match '/\.[^/]+$')
+          if ($dotFiles.Count -eq 0) { throw 'No Copilot runtime dot-files in the mur package' }
+          $dotFiles | ForEach-Object { Write-Host "  [ok] $_" }
+
       - name: Verify dotnet new reactor templates registered
         shell: pwsh
         run: |
@@ -227,7 +244,8 @@ jobs:
           # Case-sensitive on purpose: the Template Name column carries the
           # capitalised prose word ("Reactor MVU App"), which is a standalone
           # token and would satisfy a case-insensitive match on its own.
-          foreach ($shortName in @('reactor', 'reactor-mvu', 'reactor-navview', 'reactor-tabview')) {
+          # `reactor-singlefile` first shipped in pack 0.0.8-alpha.
+          foreach ($shortName in @('reactor', 'reactor-mvu', 'reactor-navview', 'reactor-tabview', 'reactor-singlefile')) {
               $token = '(?<![^\s,])' + [regex]::Escape($shortName) + '(?![^\s,])'
               if (-not [regex]::IsMatch($joined, $token)) {
                   throw "$shortName template not found in ``dotnet new list reactor`` output"

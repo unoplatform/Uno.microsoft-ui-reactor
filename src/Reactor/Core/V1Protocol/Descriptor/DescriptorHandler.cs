@@ -47,13 +47,25 @@ public class DescriptorHandler<TElement, TControl> : IElementHandler<TElement, T
 {
     private readonly ControlDescriptor<TElement, TControl> _descriptor;
     private readonly bool _hasPropUnmount;
+    private readonly bool _forcesTag;
+    private readonly bool _observesSetters;
 
     public DescriptorHandler(ControlDescriptor<TElement, TControl> descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         _descriptor = descriptor;
+        _forcesTag = descriptor.OnUnmount is not null;
         for (int i = 0; i < descriptor.Properties.Count; i++)
-            if (descriptor.Properties[i].HasUnmount) { _hasPropUnmount = true; break; }
+        {
+            var entry = descriptor.Properties[i];
+            _hasPropUnmount |= entry.HasUnmount;
+            _forcesTag |= entry.ForcesTagAtMount;
+            _observesSetters |= entry.ObservesSetters;
+        }
+        // An entry that tags lazily only knows its own teardown. A children strategy (TabView's
+        // tab items) is also torn down through the tag, which the generic walk doesn't replace.
+        if (_hasPropUnmount && descriptor.Children is not (null or None<TElement, TControl>))
+            _forcesTag = true;
     }
 
     /// <summary>The descriptor this handler interprets. Exposed for tests
@@ -103,7 +115,9 @@ public class DescriptorHandler<TElement, TControl> : IElementHandler<TElement, T
         // only for elements that carry callbacks, a key, extensions, or reference modifiers.
         // Without this, OnUnmount would fire for some elements of a type and silently not for
         // others — the callback-free ones — which is not a contract an author can reason about.
-        if (_descriptor.OnUnmount is not null || _hasPropUnmount)
+        // An entry that tags the control itself when it has teardown to do (ElementSlot on a
+        // built-in control) doesn't force it.
+        if (_forcesTag)
             Reconciler.GetOrCreateReactorState(ctrl);
 
         // §14 Phase 3-final: when the descriptor declares an ItemsHost,
@@ -119,8 +133,10 @@ public class DescriptorHandler<TElement, TControl> : IElementHandler<TElement, T
         else if (_descriptor.Children is IItemsBinderStrategy binder && ctrl is FrameworkElement feBinder)
             binder.Bind(feBinder, oldElement: null, el, ctx.Reconciler, ctx.RequestRerender, isMount: true);
 
-        // Phase 1: all bare initial writes (no echo possible — subscriptions
-        // not yet live). §14 Phase 3-final: dispatch through the
+        // Phase 1: all initial writes, bare (a synchronous echo has no live
+        // subscription to reach). A deferred echo lands after phase 2, so
+        // entries for such controls arm their write (HandCodedControlled
+        // armOnMount). §14 Phase 3-final: dispatch through the
         // context-carrying overload so OneWayBridged entries can reach the
         // reconciler/rerender helpers; existing entries forward to the
         // parameterless overload via the virtual default on PropEntry.
@@ -135,7 +151,7 @@ public class DescriptorHandler<TElement, TControl> : IElementHandler<TElement, T
 
         var getSetters = _descriptor.GetSetters;
         if (getSetters is not null)
-            ctx.ApplySetters(getSetters(el), ctrl);
+            ApplySetters(getSetters(el), ctrl, el);
         return ctrl;
     }
     // </snippet:descriptor-mount>
@@ -223,7 +239,18 @@ public class DescriptorHandler<TElement, TControl> : IElementHandler<TElement, T
 
         var getSetters = _descriptor.GetSetters;
         if (getSetters is not null)
-            ctx.ApplySetters(getSetters(newEl), ctrl);
+            ApplySetters(getSetters(newEl), ctrl, newEl);
+    }
+
+    // Setters run after the entries, so a setter wins over an entry's write. Entries that watch
+    // what a setter left behind (an element slot) look afterwards.
+    private void ApplySetters(Action<TControl>[] setters, TControl ctrl, TElement el)
+    {
+        Reconciler.ApplySetters(setters, ctrl);
+        if (!_observesSetters || setters.Length == 0) return;
+        var props = _descriptor.Properties;
+        for (int i = 0; i < props.Count; i++)
+            if (props[i].ObservesSetters) props[i].AfterSetters(ctrl, el);
     }
 
     private static void DispatchItemsHostMount(
