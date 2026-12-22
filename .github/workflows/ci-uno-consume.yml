@@ -87,14 +87,14 @@ jobs:
         include:
           - head: wasm
             framework: net10.0-browserwasm
-            workload: wasm-tools
+            workload: wasm-tools android ios
           - head: android
             framework: net10.0-android
-            workload: android
+            workload: android ios
           # Managed compile only: a device build needs a Mac, as in build-mobile.
           - head: ios
             framework: net10.0-ios
-            workload: ios
+            workload: ios android
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -111,10 +111,15 @@ jobs:
 
       - name: Setup .NET
         uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        env:
+          # Keeps workload installs file-based and independent of the SDK and workloads the runner image ships
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
           dotnet-version: 10.0.x
 
-      - name: Install the ${{ matrix.workload }} workload
+      # The counter targets desktop, WebAssembly, Android and iOS. Its restore fails with NETSDK1147
+      # unless the android and ios workloads are both installed, whichever head is built.
+      - name: Install the workloads (${{ matrix.workload }})
         run: dotnet workload install ${{ matrix.workload }}
 
       - name: Build the counter from the package
