@@ -8,7 +8,7 @@ name: CI (Uno)
 #     push to `release/stable/*` -> Uno feed (Production approval) -> nuget.org (second Production approval) -> tag
 #
 # The Uno jobs restore Uno.Sdk (from nuget.org, as pinned in global.json) and build Reactor.Uno.slnx
-# for desktop and WebAssembly, plus Android and iOS in a second job because they need extra workloads.
+# for desktop and WebAssembly, plus Android and iOS in a second job to keep each job short.
 # The counter's smoke test runs on desktop and WebAssembly in the first job, and on an Android
 # emulator in smoke-android (Linux, from an APK the second job builds).
 # They skip while Reactor.Uno.slnx is not on the branch, so the "Uno CI result" required check still
@@ -95,12 +95,13 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      # Required for the net10.0-browserwasm target.
-      - name: Install wasm-tools workload
-        run: dotnet workload install wasm-tools
+      # wasm-tools is required for the net10.0-browserwasm target. android and ios are needed too,
+      # although their heads build in the build-mobile job: the restore of a per-TFM build fails with
+      # NETSDK1147 unless the workload of every target framework of the project is installed.
+      - name: Install workloads
+        run: dotnet workload install wasm-tools android ios
 
-      # Per-TFM builds (not a bare slnx build), so this job only needs wasm-tools;
-      # the Android and iOS heads build in the build-mobile job.
+      # Per-TFM builds (not a bare slnx build).
       - name: Build desktop
         run: dotnet build Reactor.Uno.slnx -f net10.0-desktop -c Debug -bl:artifacts-logs/build-desktop.binlog
 
