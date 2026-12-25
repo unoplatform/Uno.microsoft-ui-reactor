@@ -1,4 +1,9 @@
 
+# Components
+
+Components are the building blocks of a Reactor app. Each component is a class
+with a `Render()` method that returns an element tree describing its UI.
+
 A component in Microsoft.UI.Reactor (Reactor) is a pure function from (state + props) to an element
 tree. `Render()` is called every time the component's state changes or its
 parent's render produces new props, and its only job is to return what the
@@ -15,11 +20,6 @@ becomes the unit of composition that the rest of the framework is built on
 — class components for stateful nodes, function components via `Memo` for
 inline shapes, both composed into trees by being instantiated inside their
 parent's `Render()` return value.
-
-# Components
-
-Components are the building blocks of a Reactor app. Each component is a class
-with a `Render()` method that returns an element tree describing its UI.
 
 ## Reference
 
@@ -170,8 +170,11 @@ records means structural equality. Override `ShouldUpdate` when you want
 coarser control, like ignoring cosmetic prop changes.
 
 For propless `Component`, `ShouldUpdate()` returns `false` by default,
-meaning the component only re-renders from its own state changes. Override
-and return `true` to re-render whenever the parent re-renders.
+meaning the component only re-renders from its own state changes and the
+contexts it reads with `UseContext`. Override and return `true` to
+re-render whenever the parent re-renders, which you rarely need: data that
+should refresh the component belongs in state, a context or an observable
+([`REACTOR_STATE_006`](analyzers.md#reactor_state_006)).
 
 ## Callback props and memoization
 
@@ -248,7 +251,7 @@ class FunctionComponentDemo : Component
             {
                 var (on, setOn) = ctx.UseState(false);
                 return HStack(8,
-                    ToggleSwitch(on, setOn),
+                    ToggleSwitch(on, setOn).AutomationName("Active"),
                     TextBlock(on ? "Active" : "Inactive")
                 );
             }),
@@ -472,7 +475,7 @@ class MutatingPropsDont : Component<ItemsProps>
     public override Element Render()
     {
         // Don't — this mutates the parent's collection, so the parent never
-        // sees the change and doesn't re-render.
+        // sees the change and doesn't re-render. REACTOR_STATE_002 flags it.
         Props.Items.Add("new item");
         return VStack(4, ForEach(Props.Items, (item, i) => TextBlock(item).WithKey($"{i}-{item}")));
     }
@@ -485,7 +488,9 @@ sees the change and doesn't re-render. Worse, the next time the parent
 *does* re-render and pass `Items` down again, your local mutation has
 silently changed the parent's snapshot. The fix is to call back through
 the prop's setter: take an `Action<Item> OnAdd` prop and have the parent
-own the list via [`UseState`](hooks.md).
+own the list via [`UseState`](hooks.md). The
+[`REACTOR_STATE_002`](analyzers.md#reactor_state_002) analyzer warns when a
+component changes an object it received through `Props`.
 
 ### Creating components inside render
 

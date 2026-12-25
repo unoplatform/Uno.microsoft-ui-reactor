@@ -28,9 +28,9 @@ namespace Microsoft.UI.Reactor.Diagnostics;
 /// can find where each component starts — one allocation per component, never per
 /// leaf.</para>
 ///
-/// <para><b>Who turns it on.</b> The devtools session switch. <c>ReactorApp</c>
-/// sets <see cref="Enabled"/> when the process was launched with
-/// <c>--devtools app</c> / <c>--devtools run</c>, so a retail session never
+/// <para><b>Who turns it on.</b> <c>winapp run --devtools on</c> launches the app with
+/// <c>REACTOR_SOURCEMAP=1</c> (see below) and <c>REACTOR_DIAGNOSTICS=1</c> (microsoft/winappCli#1197), and <c>ReactorApp</c> sets <see cref="Enabled"/> when the process was launched
+/// under the in-app preview host (<c>--devtools run</c>), so a retail session never
 /// pays. It is public-settable so a host that embeds its own inspector (or a
 /// test) can opt in without going through the CLI.</para>
 /// </summary>
@@ -132,7 +132,7 @@ public static partial class ReactorSourceMap
     /// </summary>
     public static SourceLocation? GetSource(UIElement control)
     {
-        var element = Reconciler.GetElementTag(control);
+        var element = Reconciler.GetMountedElement(control);
         if (element is not null)
         {
             // Native AOT diagnostics mode: a forwarding RegisterType registration that needs a
@@ -203,12 +203,12 @@ public static partial class ReactorSourceMap
     }
 
     /// <summary>
-    /// Depth ceiling for <see cref="UnwrapDecorators"/>. Real decorator nesting is a
+    /// Depth ceiling for decorator traversal. Real decorator nesting is a
     /// handful deep at most (a flyout wrapping a menu flyout wrapping its target), so
     /// this is far above any legitimate chain while still bounding a malformed
     /// third-party resolver that manufactures a new element on every call.
     /// </summary>
-    private const int MaxDecoratorDepth = 64;
+    internal const int MaxDecoratorDepth = 64;
 
     /// <summary>
     /// The decorator chain from <paramref name="element"/> (outermost) to its innermost target,

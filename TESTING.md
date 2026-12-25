@@ -37,6 +37,20 @@ dotnet test tests/Reactor.Tests -p:Platform=x64 && dotnet test tests/Reactor.Sel
 
 `Reactor.SelfTests` and `Reactor.AppTests` declare a `ProjectReference` to `Reactor.AppTests.Host` with `ReferenceOutputAssembly="false"`, so `dotnet test` rebuilds the Host first. No stale binaries. `Reactor.PackagedTests` does the same for `Reactor.PackagedTests.Host`.
 
+For `Reactor.DocPipeline.Tests`, see [Running the doc pipeline tests](docs/contributing/doc-pipeline.md#running-the-doc-pipeline-tests).
+
+## Keeping test projects connected to CI
+
+When adding a test project, declare `<IsTestProject>true</IsTestProject>` in its
+csproj and add a direct, single-command `dotnet test` step in an unrestricted PR
+workflow. `CiTestProjectCoverageTests` checks this wiring recursively. For a suite
+intentionally excluded from PR testing, keep the declaration and add its
+repository-relative csproj path and a reason to `PrTestExemptions` in that test
+class. Follow the gate's failure diagnostics, and check CI results to confirm
+tests ran. Steps mentioning `TESTINGPLATFORM_EXITCODE_IGNORE` anywhere in their
+workflow or command are rejected. The check uses literal csproj XML without
+evaluating imports, SDK defaults, or `if`/`needs` reachability.
+
 ## Flag translation
 
 The suites moved to Microsoft.Testing.Platform when xunit.v3 v4 removed VSTest
@@ -100,7 +114,7 @@ Environment variables are not argv tokens, so `MSBUILDDISABLENODEREUSE=1` is saf
 host does inherit it — child processes inherit the environment — but it is never parsed as
 an MTP option, which is what the rejection above turns on.
 
-So when a build needs `-m:1 -nodereuse:false` (the `CS2012 …\intermediatexaml\Reactor.dll`
+So when a build needs `-m:1 -nodereuse:false` (the `CS2012 …\intermediatexaml\Microsoft.UI.Reactor.dll`
 race — see [`AGENTS.md`](AGENTS.md) field notes), split the command in two:
 
 ```bash
@@ -140,9 +154,17 @@ Rule of thumb: start with a unit test. Drop to selftest only when you need a liv
 
 For native control-identity checks, compare the control's attached `ReactorState`
 (`Reconciler.GetOrCreateReactorState`), not `RuntimeHelpers.GetHashCode` of a
-C#/WinRT wrapper. GC can collect an unrooted wrapper while its native control
-remains mounted; a later query then gets a different managed hash for the same
-control. The Stack/WrapGrid panel fixtures force GC between observations and
+C#/WinRT wrapper. A control carrying `ReactorState` keeps its wrapper until
+unmount, detach or pool return, so a mounted control's wrapper survives GC. A
+subtree dropped without an unmount is only collected by a full GC: its
+native/state/wrapper cycle is broken by the runtime's reference-tracker walk,
+which young collections skip, so use `GC.Collect()` (not `GC.Collect(0)`) when
+asserting that one is collectible.
+
+A fixture that deliberately exercises a second projection must call
+`Harness.ReleaseWrapperForCollection(control)` before
+`GC.Collect()` and keep the original wrapper out of the collecting method's
+locals. The Stack/WrapGrid panel fixtures do this between observations and
 assert both native identity and the reordered child sequence.
 
 Before interpreting a green mutation run, verify the source diff contains the intended edit at
@@ -185,6 +207,31 @@ dotnet test tests/Reactor.Tests
 # Run a specific test class
 dotnet test tests/Reactor.Tests --filter-class "*ReconcilerMountUpdateTests*"
 ```
+
+### Checking XML documentation in `Reactor.Tests`
+
+`Reactor.Tests` generates XML documentation by default. Release builds,
+including the CI solution build, fail on malformed XML (`CS1570`) or unresolved
+`cref` references (`CS1574`). Fix `CS1570` first so the compiler can report the
+remaining documentation diagnostics. Missing member documentation (`CS1591`)
+is permitted. See [issue #1053](https://github.com/microsoft/microsoft-ui-reactor/issues/1053).
+
+### Committed index generation and verification
+
+Run generation and verification separately. `ApiIndexGeneratorTests.Index_IsUpToDate`
+compares both the primary API index and the plugin copy.
+The API and Search index tests only compare the committed files and never rewrite them.
+
+From the repo root, generate with `mur --regen-api` (both API copies) or
+`dotnet run --project tools/Reactor.SearchIndex` (the Gallery search index), then verify:
+
+```powershell
+dotnet test tests/Reactor.Tests -p:Platform=x64 -p:SkipSignaturesGen=true -p:SkipReactorApiGen=true --filter-class "*Tooling.ApiIndexGeneratorTests" --filter-method "*Index_IsUpToDate"
+dotnet run --project tools/Reactor.SearchIndex -- --check
+```
+
+Use `-p:Platform=ARM64` for the API test on ARM64. Keep both `Skip*` build properties:
+without them, the build can regenerate an API index before the test gets to compare it.
 
 ### Console-mutating tests need collection isolation
 
@@ -230,10 +277,30 @@ Some tests here parse repo *sources* with Roslyn rather than exercising Reactor 
 | Test | Fails when |
 |---|---|
 | `GallerySnippetAgreementTests` | A `SampleCard` snippet uses a lowerCamelCase name that does not exist in the live code beside it — the snippet renamed, or the card did and the snippet did not. Direction is snippet → live only: a snippet may omit, it may not invent. |
-| `GallerySampleLintTests` | An ItemsView view builder returns something other than an item-container root; a shape paints with `.Background(...)` instead of `Fill`/`Stroke`; or an `ms-appx` asset is missing or not copied to the output. |
+| `GallerySampleLintTests` | An ItemsView view builder returns something other than an item-container root; a shape paints with `.Background(...)` instead of `Fill`/`Stroke`; or an `ms-appx` asset is missing or not copied to the output. Also checks [PUA glyph fonts](#pua-glyph-fonts-in-gallery-samples) in live gallery code and displayed snippets. |
 | `SearchIndexGeneratorTests` | `samples/ReactorGallery/reactor-search-index.json` is stale. Regenerate with `dotnet run --project tools/Reactor.SearchIndex`. |
+| `SearchIndexCoverageTests` | A routed Gallery card is missing or out of order in the index, or a [manifest entry](tests/Reactor.Tests/Tooling/SearchIndexCoverageTests.cs) no longer names a source card. This check still catches omissions after index regeneration. |
 
 A snippet-agreement failure names the page, line, card title and identifier, and says which of the two sides to move. There is no allowlist: fix the snippet or fix the card.
+
+#### PUA glyph fonts in gallery samples
+
+`PuaStringContent_HasFontFamily` checks string content in `TextBlock`, named
+text styles such as `Body` and `Caption`, and button factories such as
+`Button`, `ToggleButton`, and `HyperlinkButton`. It checks live `ControlPages`
+code and compile-time `SampleCard` snippets for `.FontFamily(...)` on the
+element's own fluent chain. See the [Gallery authoring notes](samples/ReactorGallery/README.md#editing-sample-snippets).
+
+Roslyn resolves compile-time constants in the page's context and skips
+unreachable content in constant conditionals and simple switches. The lint
+checks source, so runtime-generated snippets, runtime font values, and font
+changes through record assignments are outside its scope.
+
+After building the unit-test project, run the PUA checks with:
+
+```powershell
+dotnet test tests/Reactor.Tests --no-build -p:Platform=x64 --filter-class '*GallerySampleLintTests' --filter-method '*Pua*'
+```
 
 ---
 
@@ -260,10 +327,25 @@ dotnet run --project tests/Reactor.AppTests.Host -- --self-test --filter "Flex"
 dotnet run --project tests/Reactor.AppTests.Host -- --self-test --shard 1/2
 ```
 
+For several filters on the same edit, build the Debug host once. It builds Reactor through
+its project reference. A separate Release build checks Release-only settings but does not
+warm the Debug build. Stop on build failure so you don't run an old binary.
+
+```powershell
+dotnet build tests\Reactor.AppTests.Host -c Debug -p:Platform=x64
+if ($LASTEXITCODE) { throw 'Host build failed' }
+foreach ($filter in 'Flex', 'SourceMapReadPath_') {
+    dotnet run --project tests\Reactor.AppTests.Host --no-build -c Debug -p:Platform=x64 -- --self-test --filter $filter
+    if ($LASTEXITCODE) { throw "Selftest failed for $filter" }
+}
+```
+
 ### Sharding the corpus across runners
 
-CI splits the selftest corpus in two for the Selftests, Packaged Selftests, AOT Selftests and
-Coverage jobs, one runner per half, with `--shard <k>/<n>`. The split lives in
+CI splits the selftest corpus across runners with `--shard <k>/<n>`: three for the Selftests and
+Packaged Selftests jobs, four for AOT Selftests (its per-shard NativeAOT publish is the longest
+fixed cost, so it needs the extra shard to finish with the others), and three for the Coverage
+lanes. The split lives in
 `tests/_shared/SelfTestShard.cs`, which both hosts and both wrappers compile.
 
 - **It is a partition by construction.** Non-pinned fixtures are dealt round-robin in registry
@@ -323,25 +405,26 @@ locating and running the Host so every mode agrees on where the binary lives; it
 configuration and TFM stamped into the test assembly by `Reactor.SelfTests.csproj`, so
 `dotnet test -c Release` finds the Release Host rather than a stale Debug one.
 
-### Fixture registration is two-place — and what that does to name searches
+### Fixture registration and TAP names
 
-Selftest: add the fixture to `AllFixtures` **and** to the `Create()` switch in
-`tests/Reactor.AppTests.Host/SelfTest/SelfTestFixtureRegistry.cs`; miss the second and
-`--list-fixtures` reports a name the run cannot produce. E2E: add it to `AllFixtures` **and**
-to the `Build` switch in `tests/Reactor.AppTests.Host/FixtureRegistry.cs` — `--list-fixtures`
-is selftest-only, so nothing warns you about the E2E half.
+Register each fixture with one name and factory in the ordered `Registrations` table. SelfTest
+uses `tests/Reactor.AppTests.Host/SelfTest/SelfTestFixtureRegistry.cs`. E2E uses
+`tests/Reactor.AppTests.Host/FixtureRegistry.cs`. Keep the relative order of existing entries
+because it determines SelfTest execution order and shard assignment, and E2E navigation order.
 
-That split also makes searching for a TAP name unsafe unless you search the whole tree. TAP
-carries two kinds of name and they live in different files: *fixture* names (registry only, and
-the class they map to is often spelled differently — `CenterOnCurrent_UsesCursorMonitor` →
-`CenterOnCurrentUsesCursorMonitor`) and *check* names (string literals in `H.Check(...)` inside
-`Fixtures/`). Neither location is a superset:
+`--list-fixtures` lists only SelfTest fixtures for the current host tier.
+`FixtureRegistryConsistencyTests` in `Reactor.Tests` checks both tables for duplicate fixture names, and that an entry carries `SelfTestTier.Packaged` exactly when its name has the `Packaged_` prefix.
+
+Search the whole host tree for names from TAP output. *Fixture* names are registered in the table,
+and the class they map to is often spelled differently (`CenterOnCurrent_UsesCursorMonitor`
+maps to `CenterOnCurrentUsesCursorMonitor`). *Check* names come from `H.Check(...)` in the
+fixture implementations.
 
 | probe | blind spot |
 |---|---|
 | grep `SelfTest/Fixtures/` only | fixture names whose class name differs |
 | grep `SelfTestFixtureRegistry.cs` only | check-only names — e.g. `WindowLevel_RuntimeFlip_Topmost`, `TabViewFill_Mounted`, `ExitTr_Removed` are all registry=0 |
-| **grep `tests/Reactor.AppTests.Host/` whole** | **literal names: none — use this** |
+| **grep `tests/Reactor.AppTests.Host/` whole** | A substring search can match a longer fixture name. Search for the full quoted fixture name. |
 
 One blind spot survives even the whole-tree grep: check names built by interpolation —
 `H.Check($"A11y_Role_{role}_Mounted", …)` — match no literal anywhere, so grepping the TAP name
@@ -412,7 +495,7 @@ to silence a flake, fix the flake instead — a skip makes the flake invisible r
 A skip is a per-run observation; tier applicability is a fixed property of the fixture, so a skip
 would restate the same permanent fact on every run and accumulate in the amber inventory — which is
 what [#1154](https://github.com/microsoft/microsoft-ui-reactor/issues/1154) was. Declare the tier in
-`SelfTestFixtureRegistry.TierRequirements` instead and the fixture is simply not selected; see §3.
+its `SelfTestFixtureRegistry.Registrations` entry instead and the fixture is simply not selected; see §3.
 
 For raw-TAP consumers (the AOT job pipes `--self-test` straight to a `.tap` artifact and greps
 `^not ok `), the Host emits a `# Total skipped fixtures: N` trailer — placed *after*
@@ -431,13 +514,15 @@ reference. Its amber is the healthy result — don't "fix" it, and don't copy it
 
 ### Selftest waiting patterns — `Render` vs `WaitFor` vs `WaitForIdleAsync`
 
-Selftests run against a real WinUI dispatcher: most user-visible work (template realization, layout, content-presenter materialization, control intrinsic `Loaded` handlers) lands on *later* dispatcher waves, not synchronously with the mount call. Always wait on a concrete idle signal — never `Task.Delay(<n>)` — and pick the right primitive for the host you're driving:
+Selftests run against a real WinUI dispatcher: most user-visible work (template realization, layout, content-presenter materialization, control intrinsic `Loaded` handlers) lands on *later* dispatcher waves, not synchronously with the mount call. Wait for a concrete state or completion signal instead of guessing with `Task.Delay(<n>)`, and pick the right primitive for the host you're driving:
 
 | You want to… | Use | Why |
 |---|---|---|
-| Pump the dispatcher once because you only need an event queue drain (no realization, no layout) | `await Harness.Render()` | Drains the **shared harness host** (`ReactorApp.PrimaryWindow?.Host`) to idle, runs `UpdateLayout`, yields Low, re-layouts. Cheap when nothing is dirty, but only knows about the harness window. |
+| Pump the dispatcher once because you only need an event queue drain (no realization, no layout) | `await Harness.Render()` | Drains `ReactorApp.PrimaryWindow?.Host` and every live host the current fixture made with `H.CreateHost()` to idle, runs `UpdateLayout`, yields Low, re-layouts. Cheap when nothing is dirty. |
 | Wait until a probe predicate against the live visual tree holds | `await Harness.WaitFor(() => H.FindText("Foo") is not null)` | Re-queries the predicate each pass against the current tree. The contention-proof alternative to a one-shot snapshot. Pass `maxPasses`/`perPassMs` to tune. **The predicate must re-query** — capturing a value from before the loop defeats it. |
-| Drain an **isolated** `ReactorHost` (one you constructed with `new ReactorHost(myWindow)`, not `H.CreateHost()`) | `await host.WaitForIdleAsync(); ((UIElement)window.Content).UpdateLayout();` | `Harness.Render()` only drives `ReactorApp.PrimaryWindow`'s host, **not** your isolated one. Drive the isolated host directly. Add a `Low`-priority `TryEnqueue` yield after `UpdateLayout` if you need to drain WinUI's deferred realization messages (TabView content-presenters, TitleBar template parts, etc.). |
+| Wait for a timer's cleanup to finish | A completion callback awaited with `Task.WaitAsync(timeout)` | Register before triggering the operation, signal after cleanup, and assert the actual state afterward. Report a timeout through `H.Check` rather than letting it escape. |
+| Check survival through a hold period or a refreshed deadline | An injected scheduler with captured callbacks; see [timer lifetime tests](#timer-lifetime-tests) | Elapsed time is the stimulus. Advance controlled schedules instead of waiting on a predicate that is already true. |
+| Drain any other host: one you built with `new ReactorHost(myWindow)`, a `ReactorHostControl`, or a secondary window's host | `await host.WaitForIdleAsync(); ((UIElement)window.Content).UpdateLayout();` | `Harness.Render()` drains only the primary window's host and the hosts `H.CreateHost()` returned during the current fixture (#1679), so a state change inside any other host re-renders a host `Harness.Render()` never awaits. Drive that host directly, then poll the outcome with `Harness.WaitFor`. Add a `Low`-priority `TryEnqueue` yield after `UpdateLayout` if you need to drain WinUI's deferred realization messages (TabView content-presenters, TitleBar template parts, etc.). |
 
 **Anti-pattern — blind delays:**
 
@@ -445,7 +530,7 @@ Selftests run against a real WinUI dispatcher: most user-visible work (template 
 // ❌ Flaky: Task.Delay is a guess; it won't catch a slower runner.
 host.Mount(...);
 await Task.Delay(200);
-await Harness.Render();    // pumps the WRONG host if `host` is isolated
+await Harness.Render();    // pumps the WRONG host: `host` is `new ReactorHost(window)`, not H.CreateHost()
 var ctrl = FindFirst<MyControl>(window.Content);   // may be null on this pass
 ```
 
@@ -473,14 +558,73 @@ Rules of thumb:
 - **`Render` only when you literally need an event-queue pump.** Anything that may be delayed (layout, control realization, template part materialization, `Loaded` cascades, lazy content presenters) needs `WaitFor` (predicate-based) or a bounded `WaitForIdleAsync` loop — not `Render` alone.
 - **`WaitFor` over a single `Render` + snapshot probe.** A one-shot probe right after `Render()` is the classic flake source on contended/AOT runners. `WaitFor` re-queries; `Render` is a single wave.
 - **But NOT for negative or exact-count assertions — `WaitFor` short-circuits.** `WaitFor` evaluates the predicate *before* its first `Render`, so it returns immediately when the predicate is already true. That makes it the wrong primitive whenever the delay is itself the observation window:
-  - *"X did not happen"* / *"fired exactly once"* / *"state is unchanged"* — e.g. `count == 0`, `CycleCountForTests == 1`, `IsExpanded` still true. Converting these to `WaitFor` makes them **vacuous**: they pass at t=0 without ever giving a violation time to appear. Keep an explicit `Render(N)` window and assert after it.
+  - *"X did not happen"* / *"fired exactly once"* / *"state is unchanged"* — e.g. `count == 0`, `CycleCountForTests == 1`, `IsExpanded` still true. Converting these to `WaitFor` makes them **vacuous**: they pass at t=0 without ever giving a violation time to appear. Keep an explicit `Render(N)` window for dispatcher observations; use [controlled scheduling](#timer-lifetime-tests) when elapsed time itself is under test.
   - Conversely, `WaitFor` is correct for *positive eventual* conditions — a control appears, a bit flips, a callback lands — because the predicate is false until the transition completes.
-  - The test: **can the predicate be true before the action you are testing?** If yes, either keep the fixed window or strengthen the predicate so it cannot (e.g. gate on `sv.VerticalOffset < 1` as well as the row text, so a still-realized row can't satisfy it while scrolled away).
+  - The test: **can the predicate be true before the action you are testing?** If yes, preserve the appropriate observation window, use controlled scheduling, or strengthen the predicate so it cannot (e.g. gate on `sv.VerticalOffset < 1` as well as the row text, so a still-realized row can't satisfy it while scrolled away).
 - **Converting a fixed delay to `WaitFor` is not a safe default — the remediation can itself be the vacuous one.** Because `WaitFor` establishes its predicate *at the moment it returns* and nothing more, the conversion is correct for an *eventual* assertion (false at t=0, converges) and silently vacuous for a *survival* assertion — "still visible", "still expanded" — which is true at t=0 and short-circuits at zero elapsed time. Before converting, ask: **if the predicate is true the instant `WaitFor` is called, does the next assertion still mean what I think it means?**
 - **Ask the same of a precondition `throw`.** Report-and-return when the fixture's other checks remain meaningful; throw loudly when the fixture is structurally invalid (a renamed reflection target) and they do not.
 - **Converting a gate can strip a settle a *later* assertion relied on.** If a following `H.Check` depended on the removed `Render(N)` rather than on its own wait, it will start failing. Give each check its own `WaitFor` instead of letting it inherit someone else's delay.
-- **`host.WaitForIdleAsync()` for isolated hosts.** If you constructed your own `ReactorHost`, neither `Harness.Render` nor `Harness.WaitFor` knows about it.
+- **`host.WaitForIdleAsync()` for every other host.** `Harness.Render` and `Harness.WaitFor` drain only the primary window's host and the hosts `H.CreateHost()` returned during the current fixture. A host built with `new ReactorHost(...)`, a `ReactorHostControl`, or a secondary window's host is unknown to both.
 - **Save and restore `ReactorApp.ActiveHostInternal`** when using an isolated host so subsequent fixtures see the shared host they expect (`var prev = ReactorApp.ActiveHostInternal; try { … } finally { if (prev is not null) ReactorApp.ActiveHostInternal = prev; }`).
+
+### Timer lifetime tests
+
+[ReconcileHighlightOverlayLifecycleTests](tests/Reactor.AppTests.Host/SelfTest/Fixtures/ReconcileHighlightOverlayLifecycleTests.cs)
+is the worked example for [issue #995](https://github.com/microsoft/microsoft-ui-reactor/issues/995).
+It combines a real-timer completion check with controlled scheduling for lifetime assertions.
+
+For **eventual expiry**, register the completion callback before `Show`, then await it with a
+bounded timeout. Keep the initial creation check and inspect the real sprite and tracking counts
+afterward: a notification alone does not prove that cleanup succeeded. The fixture uses this pattern:
+
+```csharp
+var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+overlay.TestExpiryCompleted = () => expired.TrySetResult();
+overlay.Show(canvas, targets, Array.Empty<UIElement>());
+H.Check("Expiry_Created", overlay.LiveSpriteCount == 1);
+
+bool completed;
+try
+{
+    await expired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    completed = true;
+}
+catch (TimeoutException) { completed = false; }
+H.Check("Expiry_Completed", completed);
+H.Check("Expiry_Cleared", overlay.LiveSpriteCount == 0 && overlay.ActiveTargetCount == 0);
+```
+
+For **survival and refresh**, the overlay accepts an instance-level
+`scheduleExpiry(delay, onExpire)` callback that returns a cancellation callback. Production uses
+a one-shot UI dispatcher timer; the fixture captures schedules and advances their due callbacks
+on the UI thread. Both execute the same expiry handler in
+[ReconcileHighlightOverlay](src/Reactor/Hosting/ReconcileHighlightOverlay.cs), rather than calling
+`TestForceExpire()`, which performs cleanup directly.
+
+With an 800ms hold, the refresh fixture checks this timeline without wall-clock delays:
+
+| Controlled time | Action / expected state |
+|---|---|
+| 0ms | Show; original deadline is 800ms. |
+| 500ms | Still alive; refresh cancels the old schedule and sets a new deadline at 1300ms. |
+| 900ms | Still alive beyond the original deadline. |
+| 1299ms | Still alive immediately before the refreshed deadline. |
+| 1300ms | Current callback removes both the sprite and tracking entry. |
+
+Cancellation must not make the test scheduler incapable of delivering an already queued callback.
+The queued-expiry fixture makes the original callback due without dispatching it, refreshes, then
+delivers that old callback after cancellation and checks that the refreshed sprite survives.
+The disposal fixture also delivers captured callbacks after cleanup to verify they are harmless.
+
+Verify these oracles by disabling cleanup, sprite creation, refresh re-arming, and the stale-schedule
+identity guard individually. The corresponding checks must fail while their positive controls and
+the TAP trailer remain present. Restore and rebuild the product assembly between mutations and
+the final passing run; see [mutation checks](#mutation-checks-must-prove-the-mutation-ran).
+
+```powershell
+dotnet build tests/Reactor.AppTests.Host -c Debug -p:Platform=x64 -p:SkipSignaturesGen=true -m:1 -nodereuse:false
+dotnet run --project tests/Reactor.AppTests.Host --no-build -c Debug -p:Platform=x64 -- --self-test --filter OverlayLifecycle
+```
 
 ### Suite duration budget — and why a single arbitrary fixture failure may not be about that fixture
 
@@ -494,7 +638,7 @@ This shape cost six separate investigations before it was diagnosed (issue #988)
 | `Run aborted by dispatcher-starvation hang on fixture 'X' (FailFast did not land; the wrapper's budget killed the process)` | Same signal, but the process would not die even under `FailFast`. **Still causal**, and the extra clause is the diagnosis: it points below the CLR — a native lock or a wedged UI thread. | Debug `X` as above, but expect a native cause. A dump is worth more than a managed stack here. |
 | `Run aborted: suite exceeded its <N>s budget with fixture 'X' in flight (POSITIONAL attribution…)` | The suite ran out of its shared budget with no hang signal. `X` was merely in flight. | Look at the reported elapsed-vs-budget, **not** at `X`. `--filter X` removes the other ~1400 fixtures that shared the budget — it removes the cause, so it passes whether or not `X` is healthy, in *either* direction. |
 | `Run aborted after fixture 'X'` / `Run aborted before fixture 'X'` — with ` (Host died mid-run with no '# Total failures:' trailer — NOT a budget kill; issue #978)` | The Host process stopped mid-fixture on its own (usually a native crash). **This is not #988**, and raising the budget does nothing for it. | Read the exit-code classification in the message first. Check the tail output and stderr for the native fault. |
-| Same prefixes, with ` (Host finished its run, then exited abnormally)` | The Host reached the end of its run — the trailer is present — and then failed to exit cleanly, **or** it ran to completion without ever naming the missing fixtures. | Look at teardown, not at `X`. Issue #680 (0xC0000005 at final process exit) is one known cause; the other is two-place fixture registration — a name `--list-fixtures` reports that the run's `Create()` switch does not produce. |
+| Same prefixes, with ` (Host finished its run, then exited abnormally)` | The Host reached the end of its run — the trailer is present — and then failed to exit cleanly, **or** it ran to completion without ever naming the missing fixtures. | Start with teardown and the TAP output. Issue #680 (0xC0000005 at final process exit) is a known teardown cause. Compare missing fixture names with `--list-fixtures` for the same Host binary, tier, and shard. |
 
 > **Do not let the two "arbitrary victim" failures collapse into one.** A budget kill (#988) and a silent mid-run death (#978) look nearly identical from outside: one fixture blamed, everything after it missing, and the victim moving between runs. The discriminator is the **`# Total failures:` trailer** — a budget kill interrupts a Host that *would* have printed it, whereas a Host that dies mid-fixture never reaches it. Prefer the trailer over elapsed time: timing corroborates but cannot decide, because a slow machine and a fast crash produce overlapping durations. The abort reasons above state which one fired, so this is readable off any skipped fixture without a re-run.
 
@@ -524,6 +668,9 @@ Fixtures with no result are reported **Skipped (`Assert.Inconclusive`)**, not pa
 | `REACTOR_SELFTEST_HANG_TIMEOUT_SECONDS` | 60 | Host off-dispatcher hang watchdog. **`0` or negative disables it entirely** (useful when attaching a debugger, which also auto-disables it); malformed values fall back to 60. |
 | `REACTOR_SELFTEST_VIZ_PACING` | unset | Set to `1` to restore the human-observable pacing in the docking visual-demo fixtures. |
 | `REACTOR_SELFTEST_SHARD` | unset | `<k>/<n>` runs one shard of the corpus (see [Sharding](#sharding-the-corpus-across-runners)). Read by both wrappers. Malformed values fail discovery rather than falling back. |
+| `REACTOR_SELFTEST_DIAG_DIR` | unset | Directory for the Host's one loopback stall dump (see the note below). Unset means no dump. CI sets it in the Coverage and Packaged lanes. |
+
+> **The loopback warm-up (issue #1718).** Before the first fixture, the Host starts one loopback `HttpListener`, sends it one request and closes it, off the UI thread. In the JIT lanes the first use of that path has stalled for tens of seconds, and before the warm-up it landed inside the first network fixture (`Hosting_PreviewCaptureServerEndpoints`). Every run prints `# Loopback warm-up: <ms> ms` with process counters (`cpu`, `jit`, `asm`, `gc`, `tp`), plus a per-step line when it took a second or more. A warm-up that fails or runs past 120 s is reported, and on GitHub Actions also emitted as a `::warning`, but never fails the run. That fixture still starts its server off the UI thread within a 25 s budget (`SelfTest/LoopbackHttp.cs`), so a stall there is one `_CRASH`, not a shard abort. With `REACTOR_SELFTEST_DIAG_DIR` set, a warm-up still running after 10 s makes the Host ask its own runtime for a heap dump and print `# Loopback stall: ... dump written to <path>`. The "Print loopback stall stacks" steps in `ci.yml` and `coverage.yml` run `tests/Reactor.AppTests.Host/Show-LoopbackStallDumps.ps1`, which prints the managed (`dotnet-dump`) and native (`cdb`) stacks on the runner. As with the packaged host's crash dumps, the dump itself is never uploaded. The same script reads a dump locally: `pwsh tests/Reactor.AppTests.Host/Show-LoopbackStallDumps.ps1 -DumpDir <dir>`.
 
 **Keeping the margin.** The Host emits `# Suite elapsed: <seconds>` and `# Fixture time: <name> <ms>` as TAP comments (inert to `ParseTap` and to CI's `^not ok ` greps), and `SelfTestBatch.SuiteDuration_WithinBudget` reports elapsed / budget / % every run. Above `SuiteDurationWarnSeconds` it also reports Inconclusive — deliberately not a failure, since duration depends on runner speed and a hard gate here would itself be a flake. If you see that warning, trim suite time or raise the budget **deliberately**, rather than discovering the cap in an unrelated red PR.
 
@@ -582,6 +729,53 @@ before theorising:**
 
 Do not assume "quiet machine ⇒ passes": that holds only in the interactive case.
 
+### Generated-wrapper metadata consumer (issue #1565)
+
+`tests\aot_trim_proof\Reactor.WrapperMetadata` is a separate, code-only app:
+no `App.xaml`, no explicit provider construction, and no shared selftest bootstrap
+that could accidentally root metadata. It realizes SettingsCard/SettingsExpander,
+a second Toolkit library, and a provider-free control, then changes six texts and
+requires the native card header's identity to survive. It exits nonzero on failure
+or a 45-second timeout. It opens a window but does not inject foreground input.
+
+```powershell
+dotnet build tests\aot_trim_proof\Reactor.WrapperMetadata -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:SkipSignaturesGen=true -m:1 -nr:false
+& .\tests\aot_trim_proof\Reactor.WrapperMetadata\bin\x64\Debug\net10.0-windows10.0.22621.0\win-x64\Reactor.WrapperMetadata.exe
+
+# In a Visual Studio Developer environment:
+dotnet publish tests\aot_trim_proof\Reactor.WrapperMetadata -c Release -p:Platform=x64 -r win-x64 -p:PublishAotInternal=true --self-contained -p:SkipSignaturesGen=true -m:1 -nr:false -o artifacts\wrapper-metadata-aot
+& .\artifacts\wrapper-metadata-aot\Reactor.WrapperMetadata.exe
+```
+
+The JIT run must log `dynamic-code=True`; the native run must log
+`dynamic-code=False`. Both must print `PASS updated six texts` and exit 0.
+The unused RadialGauge wrapper is a trimming sentinel: native output should contain
+the used `CardElement`/SettingsControls provider symbols but not `UnusedGaugeElement`
+or the RadialGauge metadata-provider namespace.
+
+The in-repo proof uses central package versions and Windows App SDK injection.
+For shipping-package coverage, pack `src\Reactor` at a unique local version and copy
+**only** this proof's `.csproj` and `Program.cs` into a fresh directory outside the
+repository and any inherited `Directory.Build.*` / `Directory.Packages.props`.
+Materialize its package versions in that **external copy**, where CPM is off by
+default and the repository's SDK injection is absent:
+
+```powershell
+# $consumer is the full path to the copied Reactor.WrapperMetadata.csproj.
+# Use the current central values from Directory.Build.props / Directory.Packages.props.
+dotnet add $consumer package Microsoft.WindowsAppSDK --version 2.2.0 --no-restore
+dotnet add $consumer package CommunityToolkit.WinUI.Controls.SettingsControls --version 8.3.261208 --no-restore
+dotnet add $consumer package CommunityToolkit.WinUI.Controls.HeaderedControls --version 8.3.261208 --no-restore
+dotnet add $consumer package CommunityToolkit.WinUI.Controls.RadialGauge --version 8.3.261208 --no-restore
+```
+
+Then run the same build/publish commands against the external project with
+`-p:ReactorPackageVersion=<version>` and
+`-p:RestoreAdditionalProjectSources=<local-package-feed>`. That selects a
+`PackageReference` instead of all three Reactor project references, exercising the
+generator and authoring attributes shipped in the nupkg. Use separate output
+directories; never add explicit provider roots to this automatic-registration proof.
+
 ### Running selftests under NativeAOT
 
 The Host app supports an AOT-published build so the selftest suite doubles as Reactor's primary AOT regression gate. The framework itself is AOT-clean (see [`docs/aot-support.md`](docs/aot-support.md)) but a meaningful slice of selftest *fixtures* still trip over reflection paths the AOT compiler can't preserve. Those fixtures are pre-skipped via a baked-in pattern list so the run completes and the remaining failures are visible.
@@ -620,8 +814,132 @@ Output is the same TAP stream as a normal selftest run. The runner detects AOT a
 
 A native crash terminates the AOT process — the per-fixture managed watchdog can't fire. Iterate by tailing the TAP output for the *last* `# Running: <name>` line before exit, add that name to the skip list, and re-run. Be conservative when wildcarding a family: many `Family_*` fixtures pass even when one member crashes.
 
-**4. Expected pass count.** As of 2026-10-05, an AOT run of the suite produces: 1598 fixtures total → 19 skipped, 0 failed. Seventeen of those skips come from `DefaultAotSkipPatterns` (they are the ones tagged `# SKIP crashes/hangs under NativeAOT`); `SelfTestVerdict_OnlySkips_PositiveControl` is skipped by design on every run; and `ValCov_Issue1262_PredicateCancellationReported` self-skips its checks because `EventListener` callbacks do not flow under a NativeAOT publish. The skip list covers fixtures that exercise subsystems documented as not-yet-AOT-clean in [`docs/aot-support.md`](docs/aot-support.md) (PropertyGrid auto-discovery, three Devtools fixtures whose reflection targets get trimmed — `fire`'s handler lookup, `state`'s hook read, and DependencyProperty discovery for `properties`/`setProperty` — `UseObservable` on POCOs, hot-reload state migration, XAML-metadata-dependent control hosting). When you fix one of those subsystems, drop the corresponding entries from `DefaultAotSkipPatterns` — `SelfTestRunner.ValidateDefaultSkipPatterns` aborts the run (TAP `Bail out!`, exit 1) if an entry stops matching a real fixture, but nothing detects an entry that has merely started *passing*, so re-probe periodically.
+**4. Expected pass count.** As of 2026-10-05, an AOT run of the suite produces: 1598 fixtures total → 19 skipped, 0 failed. Seventeen of those skips came from `DefaultAotSkipPatterns` (they are the ones tagged `# SKIP crashes/hangs under NativeAOT`); `SelfTestVerdict_OnlySkips_PositiveControl` is skipped by design on every run; and `ValCov_Issue1262_PredicateCancellationReported` self-skips its checks because `EventListener` callbacks do not flow under a NativeAOT publish. Since then the three Devtools fixtures in that list went with the in-app MCP server, so `DefaultAotSkipPatterns` now has 14 entries; re-probe for the current totals. The skip list covers fixtures that exercise subsystems documented as not-yet-AOT-clean in [`docs/aot-support.md`](docs/aot-support.md) (PropertyGrid auto-discovery, `UseObservable` on POCOs, hot-reload state migration, XAML-metadata-dependent control hosting). When you fix one of those subsystems, drop the corresponding entries from `DefaultAotSkipPatterns` — `SelfTestRunner.ValidateDefaultSkipPatterns` aborts the run (TAP `Bail out!`, exit 1) if an entry stops matching a real fixture, but nothing detects an entry that has merely started *passing*, so re-probe periodically.
 
+### Transforms matrix and behaviour ledger
+
+Spec 066 (transforms on the composition visual, [#1630](https://github.com/microsoft/microsoft-ui-reactor/issues/1630))
+lands as a stack of layers, and each one must change behaviour only on purpose. The
+`TransformsMatrix` selftest ([`TransformsMatrixFixture.cs`](tests/Reactor.AppTests.Host/SelfTest/Fixtures/TransformsMatrixFixture.cs),
+spec 066 §12.1) records what every combination of transform modifiers, implicit transitions and
+compositor features actually does, and compares it with a ledger committed before the first layer.
+
+**The matrix.** Every *Transform × Transition × Feature* triple (8 × 6 × 9 = 432 cases, the eighth transform being `.TransformOrigin` from spec 066 layer 5), with the
+wrapper (direct, keyed `Memo`, `ModifiedElement`), flow direction, reduced motion, user code (a
+`.Set` facade write, a facade `Translation` drag) and a sub-variant assigned so that every pair of
+values across all eight dimensions occurs at least once. The generator is seeded, and a case id is
+just its triple, for example `Scale.Opacity.Animate`, so ids never change when the pairwise
+assignment does. Reduced motion is `TransitionEngine.OverrideAnimationsEnabled`, which is what
+Reactor reads. On `main` only navigation transitions read it, and XAML implicit
+transitions follow the system setting, which a run doesn't change. Layer 2 makes `.XxxTransition()`
+read it (spec 066 §5.5), and declares the ledger change. Layer 5 adds `TransformOrigin` to the transform axis.
+
+**What a case records.** Each case runs one lifecycle — `mount`, `change` (the declared values),
+`removeFeature`, `addFeature`, `removeModifier`, `unmount`, `rentPlain` and `rentTransformed`
+(rent from the pool as a plain and as a transformed element) — and records, per step: `threw`,
+`pose` (the RenderTargetBitmap bounding box), `active` (the pose while hover, an enter or an exit
+holds the channel), `motion` (per changed channel: `ANIMATING`, `JUMPED`, `NOT-APPLIED`, `HELD`),
+`curve` (progress at a quarter of the time, in steps of 0.2: linear reads 0.2, the Fluent
+(0.8,0,0.2,1) ease 0.0, the compositor's default ease-out 0.6), except under a facade `Translation` drag,
+where the handoff migrates the drag at a varying moment, so `curve` is recorded but never compared, `running` (animations still going
+when the step settled), `residue` (transitions still installed after `removeModifier`, #1626, or `remounted` when a keyed `Memo` replaced the control),
+`opacity` (the settled opacity at the target's centre, in steps of 0.05, so a lost update reads 1.00
+instead of 0.80), `hit`/`uia`/`ttv`, `channel` (facade or visual), `pool` and `diag` (`DiagnosticLog` warnings).
+Motion is controller-driven, layout `Offset` included: each new animation is paused and seeked to
+its start, 25%, 50% and 100%, measured from where it actually starts, so no verdict depends on
+wall-clock timing. Two things RenderTargetBitmap can't see are recorded as such rather than
+guessed: a XAML transition in flight (`unobservable`) and a lone `CenterPoint` (`invisible`). An
+inconclusive verdict fails the case after its reruns, and so does a compositor that stops producing
+frames. Facade `Translation` drag cases also record `screen`, the PrintWindow pose, because
+RenderTargetBitmap reports a drag the screen doesn't show once translation is enabled (spec 066
+§12.2, Q1f; it reproduced over RDP in the spike, not on hosted runners, and each run logs which). It
+needs an interactive desktop (hosted runners have one): without one the instrument is skipped, the
+field reads `skip`, which matches any value, and a record run with a desktop replaces a recorded
+`skip` with the real pose.
+
+`model` says whether the step agrees with the analytic composition model
+([`CompositionModel.cs`](tests/Reactor.AppTests.Host/SelfTest/TransformsMatrix/CompositionModel.cs)),
+and the ledger pins every disagreement exactly (a throw or a `screen` pose is pinned by its own field).
+Each disagreement on `main`, a throw included, must be attributed
+by exactly one rule in `transforms-ledger.known.json`, and a full run fails on a rule that no
+longer matches anything. Don't bend the model to fit `main`.
+
+Before recording or comparing, the fixture runs a positive and a negative control for every
+oracle (`TransformsMatrix_Instrument_*`) and stops if one fails. A pool soak (`@soak.short`,
+`@soak.full`) churns random elements and checks every plain renter for leftover facades, XAML
+transitions and a taken visual, and every renter from the visual lane (`visualRented`, spec 066
+§7.2) for a non-identity visual, leftover implicit keys and running animations; its violation
+counts are in the ledger, so a layer that fixes a
+leak declares it. The full run also records platform probes (`@probe`) and, with an interactive
+desktop and system animations on, logs PrintWindow evidence for the XAML transition curve
+(`# TransformsMatrix screen:` lines), which is never recorded because it depends on the desktop.
+
+**Three files** in [`tests/Reactor.AppTests.Host/SelfTest/Baselines/`](tests/Reactor.AppTests.Host/SelfTest/Baselines/):
+
+| File | Written by | Contents |
+|---|---|---|
+| `transforms-ledger.json` | the recorder; never edit it by hand | One line per case step. Your PR's diff of it shows reviewers exactly which behaviours changed |
+| `transforms-ledger.expected.json` | you, per PR | One entry per intended change: `{ "case", "step", "field", "before", "after", "reason" }`. `case`, `step` and `field` take `*` and `{a,b}`; `step`, `before` and `after` default to `*`; `(absent)` is a value only one side has (a pairwise reassignment shows as step and field `dims`). The reason starts with `§9 row N` or `fixes #NNNN` |
+| `transforms-ledger.known.json` | you | Rules attributing model disagreements: `{ "case", "dims", "step", "part", "issue", "note" }`, where `part` is `pose`, `active` or `motion:<channel>`, `dims` matches the case's pairwise dimensions (`*user=SetFacade*`), and `issue` is `#NNNN` or `§9 row N` |
+
+The fixture reads these files from the checkout, so editing or re-recording them needs no
+rebuild. The packaged host falls back to the copies embedded at build time.
+
+**Modes.** `REACTOR_TRANSFORMS_MATRIX` picks one:
+
+```powershell
+# Default, in the normal (sharded) selftest corpus: the controls, a fixed seeded sample (the
+# control group, then cases until every value of every dimension appears; 9 today) and a short
+# soak, compared with the ledger. About a minute.
+dotnet run --project tests/Reactor.AppTests.Host --no-build -c Debug -p:Platform=x64 -- --self-test --filter TransformsMatrix
+
+# Every case, the full soak and the probes, compared with the ledger. About 25 minutes locally.
+$env:REACTOR_TRANSFORMS_MATRIX = 'full'
+
+# The same run, but it rewrites transforms-ledger.json instead of comparing.
+$env:REACTOR_TRANSFORMS_MATRIX = 'record'
+
+# Narrow a full or record run: `|`-separated patterns over case ids. A filtered record
+# replaces only the matching cases in the ledger.
+$env:REACTOR_TRANSFORMS_MATRIX_FILTER = 'Scale.*.Animate|@soak.short'
+```
+
+A mismatch or an inconclusive oracle reruns the case up to three times before it fails, and
+poses compare within ±2 DIP. Record mode reruns a changed case once to confirm the change, and
+keeps a committed value that the new observation matches within tolerance, so regenerating the
+ledger only rewrites lines whose behaviour changed. If any check fails (an oracle, a model rule, a
+change that doesn't reproduce), it writes `transforms-ledger.rejected.json` instead of the ledger. Under NativeAOT the `diag` field isn't
+compared, because `EventListener` callbacks don't flow there.
+
+**Declaring a change (every layer after V).**
+
+1. Run the record mode and commit the regenerated `transforms-ledger.json`. Read its diff.
+2. Replace the contents of `transforms-ledger.expected.json` with one entry per intended change,
+   citing the spec 066 §9 row it introduces or the issue it fixes. Remove or narrow a
+   `known.json` rule whose disagreements your layer fixed.
+3. `TransformsMatrixTests.Ledger_ChangesFromTheBase_AreAllDeclared` (in `Reactor.Tests`, every
+   PR) diffs your ledger against the one on the PR's **base** commit. An undeclared difference
+   fails with a ready-to-paste entry; so does an expectation that matches no difference (stale).
+   The control group (`None.None.None`, every other dimension at its default) can't change at
+   all except its `rentTransformed` step, and no expectation can excuse it.
+4. Expectations identical to the base's were landed by an earlier PR, so they're ignored: a PR
+   that doesn't touch the ledger never has to clear them, and one that does replaces them.
+
+CI passes the base commit's files in `REACTOR_TRANSFORMS_LEDGER_BASE` and
+`REACTOR_TRANSFORMS_EXPECTED_BASE` (`absent` when the base has none, `skip` outside a PR).
+Locally the base is the merge base with `origin/main`. On a branch stacked on another layer, set
+`REACTOR_TRANSFORMS_BASE_REF` to the parent branch, for example
+`$env:REACTOR_TRANSFORMS_BASE_REF = 'origin/my-layer-1'`.
+
+**CI.** The `Transforms matrix` workflow
+([`.github/workflows/transforms-matrix.yml`](.github/workflows/transforms-matrix.yml)) runs the
+full mode on PRs carrying the `transforms-matrix` label, which spec 066 layer PRs add, and nightly
+on `main`, where any difference from `main`'s own ledger is a regression or a flaky case. A
+manual run with `mode: record`, or a PR labelled `transforms-matrix-record`, uploads a regenerated
+ledger as an artifact (`transforms-matrix-record`), for when your machine records different poses
+than a hosted runner or can't record at all: a locked or disconnected session renders no
+compositor frames, and the instrument controls then refuse to record. The matrix never runs
+inside the sharded selftest corpus.
 ---
 
 ## 3. Packaged selftest (`tests/Reactor.PackagedTests`) — MSTest + TAP, under MSIX identity
@@ -770,18 +1088,18 @@ git branch -D coexist-probe
 
 ### Writing a packaged fixture
 
-Fixtures live in the shared corpus (`tests/Reactor.AppTests.Host/SelfTest/Fixtures/`). Two steps,
-and both are load-bearing. **Gate** the fixture body:
+Fixtures live in the shared corpus (`tests/Reactor.AppTests.Host/SelfTest/Fixtures/`). Add the
+fixture's name and factory to `SelfTestFixtureRegistry.Registrations`. Then configure the
+packaged tier in two steps. **Gate** the fixture body.
 
 ```csharp
 if (!PackagedIdentityFixtures.RequirePackagedTier(H, this)) return;
 ```
 
-and **declare** its tier in `SelfTestFixtureRegistry.TierRequirements`, beside its entry in
-`AllFixtures`:
+**Declare** the tier as the third element of the fixture's `Registrations` entry.
 
 ```csharp
-["Packaged_MyNewThing"] = SelfTestTier.Packaged,
+("Packaged_MyNewThing", static harness => new MyNewThingFixture(harness), SelfTestTier.Packaged),
 ```
 
 Register it with the **`Packaged_`** prefix — that is what the shim's
@@ -837,8 +1155,8 @@ once, with a real fixture to pin the contract against.
 
 ### Scope and knobs
 
-The whole corpus runs under identity, split across two CI runners (the test step took 2m35s-3m07s
-per shard on hosted runners in 2026-09).
+The whole corpus runs under identity, split across three CI runners. With two runners, the test
+step took 2m35s-3m07s per shard on hosted runners in 2026-09.
 
 | Environment variable | Effect |
 |---|---|
@@ -872,6 +1190,7 @@ E2E test classes (across two host apps):
 | `AccessibilityInteractionTests` | WinUI | Keyboard nav, live regions, headings, semantic panels |
 | `EventHandlerTests` | WinUI | OnTapped, OnSizeChanged, OnPointerPressed, OnKeyDown, UseReducer |
 | `DataGridTests` | WinUI | Click-to-edit, keyboard commit |
+| `ToolkitInputTests` | WinUI | Toolkit range thumbs, suggestion/token input, sizer drags, actual Tab focus |
 | `WinFormsInteropTests` | WinForms | XAML Island rendering, tab navigation, UIA across boundaries |
 
 ```bash
@@ -890,6 +1209,91 @@ enough that queue ordering makes a timing-sensitive race always won or always lo
 or `1`) for that environment and tool version. If the defect is *when* state is read rather than
 *whether* input arrived, prove the detector with a mutation before counting repeated green E2E
 runs as evidence.
+
+### Toolkit real-input cases (#1601)
+
+`ToolkitInputTests` hosts the actual `samples/apps/wct-controls` pages and mappings,
+not parallel test-only adapters. Both test hosts import the same sample sources and
+dependencies. The six `ToolkitInput_*` routes expose only range, rich suggestions,
+tokenizing text and the three sizers; they never navigate to the camera page.
+The host adds template-part automation IDs and read-only, sequenced native observations.
+Tests require an observation newer than the first post-action read, so a rejected
+range edit cannot pass on a stale pre-drag value.
+
+The eight cases cover accepted and rejected drags of both range thumbs, two
+Down/Enter rich-suggestion commits, typed token conversion/free text/removal,
+ContentSizer height, PropertySizer target width and both bounds, GridSplitter
+column widths, and forward/reverse focus traversal through the range thumbs.
+Keyboard tests use `App.SendKeys(..., viaSendInput: true)` without a focus target;
+pointer actions use `App.Click`/`App.Drag`. UIA Invoke is used only by the existing
+fixture navigator/reset infrastructure, never as the interaction under test.
+Drag diagnostics are captured in MSTest output/TRX: the pre-drag source bounds,
+DPI and requested destination, followed by the unmodified successful CLI JSON
+with its resolved endpoints. These are input geometry, not native manipulation
+deltas; do not infer the latter from pointer displacement alone.
+ContentSizer additionally buffers native manipulation starting/started/delta/completed
+events, initial target size and drag settings, then publishes them as HelpText only
+after completion. Its oracle derives the exact declared height from the native
+cumulative deltas and captured initial ActualHeight using Toolkit's truncation and
+bounds contract, not raw pointer distance. It requires a fresh completed gesture,
+nonzero movement in the intended direction, matching CLI coordinates/window,
+independent advertised-target identity and measurements, and an unchanged sizer
+sibling. Forward and reverse gestures each use their own start size. Only settled
+layout retains the existing two-DIP rounding tolerance; declared height must match
+exactly. The observers do not mark events handled, change manipulation settings or
+request renders during input. `ContentSizerOracleTests` exercises this validation
+headlessly without starting the host.
+GridSplitter has a separate oracle for its native Columns/PreviousAndNext,
+two-star-column contract. It captures the advertised grid/panes independently,
+checks stable definition identities and exact native star weights from initial
+ActualWidths plus/minus the signed cumulative delta, then checks settled pane
+geometry and the unchanged pixel middle column/grid/row. Native bounds reject
+invalid candidate pairs; this is not PropertySizer's clamp contract.
+`GridSplitterOracleTests` covers the pure calculation and evidence validation.
+RangeSelector keyboard **value** changes remain unsupported by the sample's
+controlled mapping because this Toolkit version does not raise `ValueChanged`
+for them. Tab traversal does not claim to cover that limitation.
+
+Headless preparation (no host launch or package registration):
+
+```powershell
+dotnet build tests\Reactor.AppTests -c Debug -p:Platform=x64 -p:SkipSignaturesGen=true -m:1 -nodereuse:false
+dotnet build tests\Reactor.PackagedTests.Host -c Debug -p:Platform=x64 -p:SkipSignaturesGen=true -m:1 -nodereuse:false
+pwsh -NoProfile -File tests\Reactor.AppTests\InputGuardClassification.Tests.ps1
+dotnet test tests\Reactor.AppTests --no-build -c Debug -p:Platform=x64 --filter "ClassName=Microsoft.UI.Reactor.AppTests.Tests.InputCapabilityDiagnosticsTests|ClassName=Microsoft.UI.Reactor.AppTests.Tests.ContentSizerOracleTests|ClassName=Microsoft.UI.Reactor.AppTests.Tests.GridSplitterOracleTests|ClassName=Microsoft.UI.Reactor.AppTests.Tests.InfrastructureHelperTests"
+```
+
+For a separately authorized read-only readiness capture,
+`SessionInteractivityGuard.CaptureInputCapability()` records one `GetCursorPos`
+result and its immediate native error before sampling caller/desktop metadata.
+Error zero on a failed call is reported as unknown, never fabricated as
+`ACCESS_DENIED`. Metadata is labeled as later, non-atomic context; it does not
+prove the reason for the earlier result. `GetState()` remains a separate probe:
+`Active` does not establish that its WTS query succeeded or guarantee foreground
+ownership, and cursor readability does not prove a future input call is allowed.
+The existing failure remains Inconclusive and prevents dispatch without retry.
+CI's skipped-input gate and stress reporting recognize the stable
+`[REACTOR_E2E_INPUT_BLOCKED]` marker, independently of the precise native error
+wording, so these Inconclusive results cannot be mistaken for executed passes.
+`InputCapabilityDiagnosticsTests` checks this reporting with fake observations,
+without making native readiness calls.
+
+Compilation and headless helper tests are **not runtime input passes**. To execute
+the new cases, obtain explicit authorization for an unlocked, interactive Windows
+desktop with input injection available, the pinned SDK/.NET runtime and a working
+`winapp ui` CLI. Reserve that desktop for the run, with no simultaneous user input,
+other UI automation or selftests. No camera access, OS settings changes, elevation
+or Appx installation/registration is needed. After authorization, the bounded run is:
+
+```powershell
+$env:REACTOR_E2E_RETRIES = '0'
+dotnet test tests\Reactor.AppTests --no-build -c Debug -p:Platform=x64 --filter "ClassName=Microsoft.UI.Reactor.AppTests.Tests.ToolkitInputTests" --report-trx --report-trx-filename toolkit-input.trx
+```
+
+Require eight executed passes, not skips/inconclusive results. Stop on detected
+human input and seek renewed authorization rather than trying another transport
+or host. Runtime checks and mutation checks remain necessary before closing #1601;
+the authored test inventory alone does not establish coverage.
 
 ### The suite runs as one named winapp workflow
 
@@ -1002,6 +1406,15 @@ suite rather than merely lose continuity, and the harness synthesizes an id inst
 > mid-test — a real and reproducible source of local flake that is *not* a product regression.
 > Running the tier on a desktop you are not also using is the only fix for that.
 
+> **Don't foreground the Host with a bare `SetForegroundWindow` from the test process.** winapp's
+> click/drag verbs activate the Host with a real pointer press, but a test that asks for the
+> foreground itself is subject to Windows' foreground lock: once another process's input (such as
+> an earlier winapp click) has activated a different window, the long-lived test process's call is
+> silently refused. Every retry then repeats the same refused call. `MarkdownSelectionInputProofTests.AcquireForeground`
+> first injects a zero mouse input (no movement, no button) so the test process owns the last
+> input, then retries `SetForegroundWindow` each poll. It avoids an `AttachThreadInput` bridge,
+> which can block on a hung foreground thread. On timeout it reports what held the foreground.
+
 > **Our own Host launch is one of those windows.** The guarantee covers the *body* of a run,
 > not its startup. `HostLaunch.LaunchAndBind` starts the Host and brings its window up directly,
 > before any `winapp ui` call has been made and therefore before this suite holds a turn at all.
@@ -1066,10 +1479,10 @@ dotnet build tests/Reactor.AppTests.Host      -c Debug -p:Optimize=false -p:Debu
 # Step 2: Instrument the product DLLs statically
 #         (dynamic instrumentation skips referenced assemblies)
 dotnet-coverage instrument \
-  "tests/Reactor.AppTests.Host/bin/$(RuntimeIdentifier)/Debug/net10.0-windows10.0.22621.0/Reactor.dll" \
+  "tests/Reactor.AppTests.Host/bin/$(RuntimeIdentifier)/Debug/net10.0-windows10.0.22621.0/Microsoft.UI.Reactor.dll" \
   -s coverage.settings.xml
 dotnet-coverage instrument \
-  "tests/Reactor.AppTests.Host/bin/$(RuntimeIdentifier)/Debug/net10.0-windows10.0.22621.0/Reactor.Advanced.dll" \
+  "tests/Reactor.AppTests.Host/bin/$(RuntimeIdentifier)/Debug/net10.0-windows10.0.22621.0/Microsoft.UI.Reactor.Advanced.dll" \
   -s coverage.settings.xml
 
 # Step 3: Collect
@@ -1080,7 +1493,7 @@ dotnet-coverage collect -s coverage.settings.xml \
 # --- Merge ---
 # The exact union of covered lines. Not `dotnet-coverage merge`: it drops covered lines
 # from these reports (tests/coverage/ci/README.md explains why). It refuses reports that
-# do not list the same lines, such as a selftest report whose Reactor.Advanced.dll was
+# do not list the same lines, such as a selftest report whose Microsoft.UI.Reactor.Advanced.dll was
 # not instrumented in Step 2.
 pwsh tests/coverage/ci/Merge-Cobertura.ps1 -OutFile merged.cobertura.xml \
   unit.cobertura.xml selftest.cobertura.xml
@@ -1104,20 +1517,24 @@ pwsh tests/coverage/ci/Merge-Cobertura.ps1 -OutFile coverage\merged.cobertura.xm
 You don't have to run the merge locally — the **Coverage** workflow
 (`.github/workflows/coverage.yml`) runs this same unit + selftest recipe and
 reports the merged line/branch numbers, **compared against a cached `main`
-baseline**. It runs the recipe as parallel lanes: one unit lane and two selftest
+baseline**. It runs the recipe as parallel lanes: one unit lane and three selftest
 shards, each running `Measure-Coverage.ps1 -Part Unit|SelfTest`. A final
 **Merged coverage** job unions their reports (`-Part Merge`), and refuses to
 report a number unless it received exactly the expected lane reports.
 
 - **Automatic on every PR:** it runs on each PR commit, measures the merged
-  coverage of the **PR head** (a unit lane and two selftest shards, merged), and posts a **sticky
+  coverage of the **PR head** (a unit lane and three selftest shards, merged), and posts a **sticky
   comment** showing `base | PR | Δ` for line + branch, with a direction-aware
   status (✅ higher / ⚠️ lower / ≈ within noise). It updates in place on new
   commits. No action needed — it just works. (Doc-only PRs are skipped.)
-- **Baseline refresh on `main`:** each push to `main` (re)measures main and stores
-  a `coverage-baseline` artifact; PRs compare against the newest one, so they never
-  re-measure main. Until the first post-merge push publishes a baseline, PRs render
-  "baseline unavailable".
+- **Baseline refresh on `main`:** each push to `main` measures that commit and stores
+  a `coverage-baseline` artifact, so PRs never re-measure main. A PR compares
+  against the baseline of the `main` commit it is based on (its merge base), waiting
+  up to 45 minutes if that commit is still being measured. If that commit has no
+  baseline, the PR uses its nearest ancestor's and the comment says how many commits
+  apart they are. See the
+  [baseline model](tests/coverage/ci/README.md#baseline-model). Until the first
+  post-merge push publishes a baseline, PRs render "baseline unavailable".
 - **Manual trigger (PR):** use **Actions → Coverage → Run workflow** and enter the
   PR number, or run `gh workflow run coverage.yml -f pr_number=<PR>`. This measures
   that PR head (works for forks) and writes the numbers to the run's **job
@@ -1131,7 +1548,7 @@ report a number unless it received exactly the expected lane reports.
 The measurement runs in the unprivileged `pull_request` context (it builds and
 runs PR code, so it holds no write token) and uploads only the raw numbers; the
 privileged `coverage-comment.yml` (`workflow_run`) checks out trusted code,
-re-validates the head numbers **and** the cached `main` baseline, renders the
+re-validates the head numbers **and** the `main` baseline for the PR's base, renders the
 comparison comment, and posts it, resolving the target PR from the trusted
 `workflow_run` head SHA. Measuring only the head, not the base as well, keeps a PR to
 one measurement; a missing baseline is non-fatal (it degrades to a "baseline unavailable"

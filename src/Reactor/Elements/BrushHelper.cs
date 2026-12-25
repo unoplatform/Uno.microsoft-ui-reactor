@@ -55,6 +55,8 @@ public static class BrushHelper
     /// </remarks>
     internal static bool TryParseColor(string color, out global::Windows.UI.Color parsed)
     {
+        if (color.StartsWith('#'))
+            return TryParseHex(color, out parsed);
         switch (color.ToLowerInvariant())
         {
             case "red": parsed = global::Windows.UI.Color.FromArgb(255, 255, 0, 0); return true;
@@ -66,8 +68,6 @@ public static class BrushHelper
             case "lightgray" or "lightgrey": parsed = global::Windows.UI.Color.FromArgb(255, 211, 211, 211); return true;
             case "transparent": parsed = global::Windows.UI.Color.FromArgb(0, 0, 0, 0); return true;
         }
-        if (color.StartsWith('#'))
-            return TryParseHex(color, out parsed);
         parsed = FallbackGray;
         return false;
     }
@@ -76,7 +76,7 @@ public static class BrushHelper
         // Fallback to gray for malformed hex, consistent with named color fallback
         TryParseHex(hex, out var parsed) ? parsed : FallbackGray;
 
-    private static bool TryParseHex(string hex, out global::Windows.UI.Color parsed)
+    private static bool TryParseHex(ReadOnlySpan<char> hex, out global::Windows.UI.Color parsed)
     {
         hex = hex.TrimStart('#');
         if (hex.Length == 6
@@ -97,6 +97,21 @@ public static class BrushHelper
             return true;
         }
         parsed = FallbackGray;
+        return false;
+    }
+
+    /// <summary>
+    /// Structural brush comparison. <see cref="Parse"/> caches the parsed color but returns a
+    /// fresh <see cref="SolidColorBrush"/> on every call (brushes have thread affinity), so a
+    /// solid brush compares by color and opacity. Other brushes compare by reference. Reads the
+    /// brushes, so it runs on the UI thread.
+    /// </summary>
+    internal static bool BrushesEqual(Brush? a, Brush? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null) return false;
+        if (a is SolidColorBrush sa && b is SolidColorBrush sb)
+            return sa.Color == sb.Color && sa.Opacity == sb.Opacity;
         return false;
     }
 }

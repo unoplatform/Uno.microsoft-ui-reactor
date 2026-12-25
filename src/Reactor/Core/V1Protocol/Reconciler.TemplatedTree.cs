@@ -12,12 +12,25 @@ namespace Microsoft.UI.Reactor.Core;
 // members (this is a pure same-class move, not a lifecycle extraction) because
 // the subsystem's teardown uses core helpers: TemplatedTreeViewHandler clears
 // the `_typedTreeListControls` CWT subscription marker, and
-// FindTypedTreeListControl/FindDescendantListView live in Reconciler.cs.
+// FindTypedTreeListControl/FindDescendantListView live in Reconciler.Unmount.cs.
 // TemplatedTreeViewHandler delegates here via
 // ctx.Reconciler.MountTemplatedTreeView / UpdateTemplatedTreeView.
 public sealed partial class Reconciler
 {
     // ── Typed, data-driven TreeView<T> ───────────────────────────────────
+
+    // The IsExpanded value the typed TreeView last declared for each node (a boxed bool, or
+    // unset). An update writes the selector only when it declares something different, so
+    // the user's own expansion survives re-renders. Compared against this snapshot, not the
+    // old element's selector, because a selector that reads mutable app state returns the
+    // new value through the old delegate too. An attached DP rather than a table keyed by
+    // the node, because WinRT can hand back a fresh managed wrapper for the same native node.
+    private static readonly DependencyProperty s_typedTreeDeclaredExpandedProperty =
+        DependencyProperty.RegisterAttached(
+            "ReactorTypedTreeDeclaredExpanded",
+            typeof(object),
+            typeof(Reconciler),
+            new PropertyMetadata(null));
 
     /// <summary>
     /// Mounts a typed <see cref="TemplatedTreeViewElementBase"/>. Builds a WinUI
@@ -72,7 +85,9 @@ public sealed partial class Reconciler
     /// </summary>
     private static WinUI.TreeViewNode BuildTemplatedTreeNode(TemplatedTreeViewElementBase el, object item)
     {
-        var node = new WinUI.TreeViewNode { Content = item, IsExpanded = el.GetIsExpanded(item) };
+        bool expanded = el.GetIsExpanded(item);
+        var node = new WinUI.TreeViewNode { Content = item, IsExpanded = expanded };
+        node.SetValue(s_typedTreeDeclaredExpandedProperty, expanded);
         var children = el.GetChildren(item);
         if (children is not null)
             foreach (var child in children)
@@ -248,7 +263,7 @@ public sealed partial class Reconciler
 
             using var realizationTheme = EnterRealizationTheme(container);
             var newView = n.BuildView(data);
-            if (cc.Content is UIElement existing && GetElementTag(cc) is Element oldView && CanUpdate(oldView, newView))
+            if (cc.Content is UIElement existing && GetMountedElement(cc) is Element oldView && CanUpdate(oldView, newView))
             {
                 var replacement = UpdateHostedChild(oldView, newView, existing, requestRerender);
                 if (replacement is not null && !ReferenceEquals(cc.Content, replacement))
@@ -298,8 +313,22 @@ public sealed partial class Reconciler
                 // hand back the current T (value-type T is boxed fresh).
                 node.Content = newItem;
 
+                // The selector declares a node's expansion. Write it only when the declared
+                // value changed, so a node the user expanded or collapsed keeps that state
+                // across re-renders and resource refreshes.
                 bool expanded = newEl.GetIsExpanded(newItem);
-                if (node.IsExpanded != expanded) node.IsExpanded = expanded;
+                bool declared = node.GetValue(s_typedTreeDeclaredExpandedProperty) is bool last
+                    ? last
+                    : oldEl.GetIsExpanded(match.OldItem);
+                if (declared != expanded)
+                {
+                    node.SetValue(s_typedTreeDeclaredExpandedProperty, expanded);
+                    if (node.IsExpanded != expanded)
+                    {
+                        node.IsExpanded = expanded;
+                        CountPerfChanges();
+                    }
+                }
 
                 DiffTemplatedTreeNodes(
                     node.Children,
@@ -311,6 +340,7 @@ public sealed partial class Reconciler
             else
             {
                 target.Add(BuildTemplatedTreeNode(newEl, newItem));
+                CountPerfChanges();
             }
         }
 
@@ -318,7 +348,10 @@ public sealed partial class Reconciler
         // containers recycle → the ContainerContentChanging recycle path tears
         // their views down.
         foreach (var leftover in oldByKey.Values)
+        {
             liveNodes.Remove(leftover.Node);
+            CountPerfChanges();
+        }
 
         // Reorder/insert so liveNodes matches `target`. Reused nodes already in
         // the right slot mean zero collection mutations (the common case).
@@ -327,7 +360,11 @@ public sealed partial class Reconciler
             if (j < liveNodes.Count && ReferenceEquals(liveNodes[j], target[j])) continue;
 
             int current = IndexOfNode(liveNodes, target[j], j);
-            if (current >= 0) liveNodes.RemoveAt(current);
+            if (current >= 0)
+            {
+                liveNodes.RemoveAt(current);
+                CountPerfChanges(); // a reused node moved (a new one was counted when built)
+            }
             liveNodes.Insert(j, target[j]);
         }
         // Trim any stragglers beyond the target length (defensive — removals

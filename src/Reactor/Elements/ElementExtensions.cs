@@ -40,14 +40,14 @@ public static partial class ElementExtensions
     // ════════════════════════════════════════════════════════════════
 
     public static T Margin<T>(this T el, double uniform) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Margin = new Thickness(uniform) });
+        el.Margin(new Thickness(uniform));
 
     // Two-argument spacing follows the same order everywhere in Reactor:
     // horizontal FIRST, then vertical. This keeps `.Margin(...)`,
     // `.Padding(...)`, and `.FlexPadding(...)` aligned and matches the mental
     // model of Thickness(left/right, top/bottom).
     public static T Margin<T>(this T el, double horizontal, double vertical) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Margin = new Thickness(horizontal, vertical, horizontal, vertical) });
+        el.Margin(new Thickness(horizontal, vertical, horizontal, vertical));
 
     // Default values on the per-side overload let callers name only the sides
     // they want (`.Margin(top: 10)`, `.Margin(left: 8, right: 8)`). Existing
@@ -57,80 +57,112 @@ public static partial class ElementExtensions
     // (fewer parameters → preferred match). Mirrors WPF Thickness defaults:
     // unspecified sides are zero.
     public static T Margin<T>(this T el, double left = 0.0, double top = 0.0, double right = 0.0, double bottom = 0.0) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Margin = new Thickness(left, top, right, bottom) });
+        el.Margin(new Thickness(left, top, right, bottom));
 
     // The struct overload exists so a `.Set(fe => fe.Margin = someThickness)` — the exact
-    // shape REACTOR_POOL_001 flags — is a lift-and-shift rather than a rewrite: the value
+    // shape REACTOR_MOD_002 flags — is a lift-and-shift rather than a rewrite: the value
     // moves across untouched, with no need to decompose it into four doubles or re-type
     // the local holding it. Mirrors the BorderThickness(Thickness) overload below. The
     // double overloads stay the ergonomic default.
     public static T Margin<T>(this T el, Thickness thickness) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Margin = thickness });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { Margin = thickness }
+            : new LayoutModifiers { Margin = thickness });
 
     public static T Padding<T>(this T el, double uniform) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Padding = new Thickness(uniform) });
+        el.Padding(new Thickness(uniform));
 
     // Same ordering as Margin above — horizontal first, then vertical.
     public static T Padding<T>(this T el, double horizontal, double vertical) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Padding = new Thickness(horizontal, vertical, horizontal, vertical) });
+        el.Padding(new Thickness(horizontal, vertical, horizontal, vertical));
 
     // Same defaulting story as Margin above — `.Padding(top: 8)` etc. are
     // valid; existing 1-arg / 2-arg / 4-arg positional call shapes still bind
     // to the more-specific overloads.
     public static T Padding<T>(this T el, double left = 0.0, double top = 0.0, double right = 0.0, double bottom = 0.0) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Padding = new Thickness(left, top, right, bottom) });
+        el.Padding(new Thickness(left, top, right, bottom));
 
     // Same lift-and-shift story as Margin(Thickness) above.
     public static T Padding<T>(this T el, Thickness thickness) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Padding = thickness });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { Padding = thickness }
+            : new LayoutModifiers { Padding = thickness });
 
     // ── Logical (BiDi-aware) layout modifiers ───────────────────────
     // InlineStart = left in LTR, right in RTL. InlineEnd = right in LTR, left in RTL.
     // Resolved at mount/update time based on FlowDirection.
 
     public static T MarginInlineStart<T>(this T el, double value) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MarginInlineStart = value });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MarginInlineStart = value }
+            : new LayoutModifiers { MarginInlineStart = value });
 
     public static T MarginInlineEnd<T>(this T el, double value) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MarginInlineEnd = value });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MarginInlineEnd = value }
+            : new LayoutModifiers { MarginInlineEnd = value });
 
     public static T PaddingInlineStart<T>(this T el, double value) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { PaddingInlineStart = value });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { PaddingInlineStart = value }
+            : new LayoutModifiers { PaddingInlineStart = value });
 
     public static T PaddingInlineEnd<T>(this T el, double value) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { PaddingInlineEnd = value });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { PaddingInlineEnd = value }
+            : new LayoutModifiers { PaddingInlineEnd = value });
 
     public static T BorderInlineStart<T>(this T el, Thickness thickness) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { BorderInlineStart = thickness });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { BorderInlineStart = thickness }
+            : new LayoutModifiers { BorderInlineStart = thickness });
 
     public static T Width<T>(this T el, double width) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Width = width });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { Width = width }
+            : new LayoutModifiers { Width = width });
 
     public static T Height<T>(this T el, double height) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Height = height });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { Height = height }
+            : new LayoutModifiers { Height = height });
 
     public static T Size<T>(this T el, double width, double height) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { Width = width, Height = height });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { Width = width, Height = height }
+            : new LayoutModifiers { Width = width, Height = height });
 
     public static T MinWidth<T>(this T el, double w) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MinWidth = w });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MinWidth = w }
+            : new LayoutModifiers { MinWidth = w });
 
     public static T MinHeight<T>(this T el, double h) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MinHeight = h });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MinHeight = h }
+            : new LayoutModifiers { MinHeight = h });
 
     public static T MaxWidth<T>(this T el, double w) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MaxWidth = w });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MaxWidth = w }
+            : new LayoutModifiers { MaxWidth = w });
 
     public static T MaxHeight<T>(this T el, double h) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { MaxHeight = h });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { MaxHeight = h }
+            : new LayoutModifiers { MaxHeight = h });
 
     // ── Alignment ───────────────────────────────────────────────────
 
     public static T HAlign<T>(this T el, HorizontalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { HorizontalAlignment = alignment });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { HorizontalAlignment = alignment }
+            : new LayoutModifiers { HorizontalAlignment = alignment });
 
     public static T VAlign<T>(this T el, VerticalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { VerticalAlignment = alignment });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { VerticalAlignment = alignment }
+            : new LayoutModifiers { VerticalAlignment = alignment });
 
     // Long-form aliases matching the WinUI/WPF FrameworkElement property names.
     // The agent's first-instinct write is `.HorizontalAlignment(...)`; making
@@ -138,23 +170,33 @@ public static partial class ElementExtensions
     // Parameter types are fully qualified because the method names shadow the
     // enum names in this scope.
     public static T HorizontalAlignment<T>(this T el, Microsoft.UI.Xaml.HorizontalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { HorizontalAlignment = alignment });
+        el.HAlign(alignment);
 
     public static T VerticalAlignment<T>(this T el, Microsoft.UI.Xaml.VerticalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { VerticalAlignment = alignment });
+        el.VAlign(alignment);
 
     public static T HorizontalContentAlignment<T>(this T el, Microsoft.UI.Xaml.HorizontalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { HorizontalContentAlignment = alignment });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { HorizontalContentAlignment = alignment }
+            : new LayoutModifiers { HorizontalContentAlignment = alignment });
 
     public static T VerticalContentAlignment<T>(this T el, Microsoft.UI.Xaml.VerticalAlignment alignment) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { VerticalContentAlignment = alignment });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { VerticalContentAlignment = alignment }
+            : new LayoutModifiers { VerticalContentAlignment = alignment });
 
     public static T Center<T>(this T el) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers
-        {
-            HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center,
-            VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center,
-        });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with
+            {
+                HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center,
+                VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center,
+            }
+            : new LayoutModifiers
+            {
+                HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center,
+                VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center,
+            });
 
     // ── Theme override ───────────────────────────────────────────────
 
@@ -169,18 +211,17 @@ public static partial class ElementExtensions
     /// </para>
     /// </summary>
     public static T RequestedTheme<T>(this T el, ElementTheme theme) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { RequestedTheme = theme });
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { RequestedTheme = theme }
+            : new LayoutModifiers { RequestedTheme = theme });
 
     // ── Visibility ──────────────────────────────────────────────────
 
     /// <summary>Sets whether the element is visible or collapsed.</summary>
     public static T IsVisible<T>(this T el, bool isVisible) where T : Element =>
-        ModifyLayout(el, new LayoutModifiers { IsVisible = isVisible });
-
-    /// <inheritdoc cref="IsVisible{T}(T, bool)"/>
-    [Obsolete("Use IsVisible() — aligns with WinUI boolean modifier naming (see #268).")]
-    public static T Visible<T>(this T el, bool isVisible) where T : Element =>
-        el.IsVisible(isVisible);
+        WithLayout(el, el.Modifiers?.Layout is { } layout
+            ? layout with { IsVisible = isVisible }
+            : new LayoutModifiers { IsVisible = isVisible });
 
     public static T Opacity<T>(this T el, double opacity) where T : Element =>
         ModifyVisual(el, new VisualModifiers { Opacity = opacity });
@@ -194,8 +235,31 @@ public static partial class ElementExtensions
     public static T Rotation<T>(this T el, float degrees) where T : Element =>
         ModifyVisual(el, new VisualModifiers { Rotation = degrees });
 
+    /// <summary>
+    /// Sets the pivot for <c>.Scale()</c> and <c>.Rotation()</c> in pixels from the element's
+    /// leading top corner. Combined with <see cref="TransformOrigin{T}(T, float, float)"/>, it is an
+    /// offset added to the size-relative origin, like CSS <c>calc(50% + 10px)</c>.
+    /// </summary>
     public static T CenterPoint<T>(this T el, global::System.Numerics.Vector3 center) where T : Element =>
         ModifyVisual(el, new VisualModifiers { CenterPoint = center });
+
+    /// <summary>
+    /// Sets the pivot for <c>.Scale()</c> and <c>.Rotation()</c> as a fraction of the element's
+    /// laid-out size: <c>(0.5f, 0.5f)</c> is the centre, <c>(0, 0)</c> the leading top corner. The pivot
+    /// follows resizes and size animations, and <c>x</c> is flow-relative, so <c>0</c> is the right
+    /// edge in a right-to-left layout. A <c>.CenterPoint()</c> on the same element is added as a pixel
+    /// offset. Without this modifier the pivot is the <c>.CenterPoint()</c> value, or the leading top
+    /// corner.
+    /// <para><b>Grow from the centre on hover:</b>
+    /// <c>Border(card).TransformOrigin(0.5f, 0.5f).InteractionStates(s =&gt; s.PointerOver(scale: 1.05f))</c></para>
+    /// </summary>
+    /// <remarks>
+    /// Spec 066 §8. The pivot is an expression on the element's composition visual, so the modifier
+    /// takes the visual (like the other transform modifiers). While <c>.LayoutAnimation()</c> animates
+    /// the size, the pivot follows the animating size, not the final layout size.
+    /// </remarks>
+    public static T TransformOrigin<T>(this T el, float x, float y) where T : Element =>
+        ModifyVisual(el, new VisualModifiers { TransformOrigin = new global::System.Numerics.Vector2(x, y) });
 
     // ── Typography (any Control or TextBlock) ─────────────────────
     // These set font properties via ElementModifiers, so they work on ANY element
@@ -795,11 +859,6 @@ public static partial class ElementExtensions
     public static TextBlockElement IsTextSelectionEnabled(this TextBlockElement el, bool enabled = true) =>
         el with { IsTextSelectionEnabled = enabled };
 
-    /// <inheritdoc cref="IsTextSelectionEnabled"/>
-    [Obsolete("Use IsTextSelectionEnabled() — aligns with WinUI naming (see #268).")]
-    public static TextBlockElement Selectable(this TextBlockElement el, bool selectable = true) =>
-        el.IsTextSelectionEnabled(selectable);
-
     public static TextBlockElement FontFamily(this TextBlockElement el, string family) =>
         el with { FontFamily = WinRTCache.GetFontFamily(family) };
 
@@ -1075,11 +1134,6 @@ public static partial class ElementExtensions
     public static TextBoxElement IsReadOnly(this TextBoxElement el, bool readOnly = true) =>
         el with { IsReadOnly = readOnly };
 
-    /// <inheritdoc cref="IsReadOnly(TextBoxElement, bool)"/>
-    [Obsolete("Use IsReadOnly() — aligns with WinUI naming (see #268).")]
-    public static TextBoxElement ReadOnly(this TextBoxElement el, bool readOnly = true) =>
-        el.IsReadOnly(readOnly);
-
     public static TextBoxElement AcceptsReturn(this TextBoxElement el, bool accepts = true) =>
         el with { AcceptsReturn = accepts };
 
@@ -1193,11 +1247,6 @@ public static partial class ElementExtensions
     public static T IsEnabled<T>(this T el, bool enabled = true) where T : Element =>
         Modify(el, new ElementModifiers { IsEnabled = enabled });
 
-    /// <inheritdoc cref="IsEnabled{T}(T, bool)"/>
-    [Obsolete("Use IsEnabled(false) — aligns with WinUI naming (see #268).")]
-    public static T Disabled<T>(this T el, bool disabled = true) where T : Element =>
-        el.IsEnabled(!disabled);
-
     /// <summary>
     /// Keeps the button keyboard-focusable while presenting it as disabled
     /// (visually dimmed, click suppressed). Use for submit buttons gated on
@@ -1211,11 +1260,6 @@ public static partial class ElementExtensions
     /// </summary>
     public static ButtonElement IsDisabledFocusable(this ButtonElement el, bool disabled = true) =>
         el with { IsDisabledFocusable = disabled };
-
-    /// <inheritdoc cref="IsDisabledFocusable"/>
-    [Obsolete("Use IsDisabledFocusable() — aligns with WinUI naming (see #268).")]
-    public static ButtonElement DisabledFocusable(this ButtonElement el, bool disabled = true) =>
-        el.IsDisabledFocusable(disabled);
 
     // ── Command binding (.Command) — issue #133 ────────────────────
     //
@@ -1318,7 +1362,7 @@ public static partial class ElementExtensions
     public static T Background<T>(this T el, ThemeRef theme) where T : Element =>
         ModifyTheme(el, "Background", theme);
 
-    // ── Foreground (Control, TextBlock) ──────────────────────────
+    // ── Foreground ──────────────────────────────────────────────
 
     /// <summary>
     /// Sets the foreground from a color string (named color or #RRGGBB / #AARRGGBB).
@@ -1334,9 +1378,10 @@ public static partial class ElementExtensions
         ModifyVisual(el, new VisualModifiers { Foreground = brush });
 
     /// <summary>
-    /// Sets the foreground from a WinUI theme resource. Resolves at render time
-    /// and adapts when the theme changes (Light ↔ Dark).
-    /// Usage: <c>TextBlock("Hello").Foreground(Theme.PrimaryText)</c>
+    /// Sets the foreground from a WinUI theme resource on <see cref="WinUI.Control"/>,
+    /// <see cref="WinUI.TextBlock"/>, <see cref="WinUI.RichTextBlock"/>, or <see cref="WinUI.IconElement"/>.
+    /// WinUI updates the brush when the element's effective theme changes.
+    /// For example, <c>RichTextBlock("Hello").Foreground(Theme.PrimaryText)</c>.
     /// </summary>
     public static T Foreground<T>(this T el, ThemeRef theme) where T : Element =>
         ModifyTheme(el, "Foreground", theme);
@@ -1494,11 +1539,6 @@ public static partial class ElementExtensions
     /// <summary>Sets whether the ComboBox is editable.</summary>
     public static ComboBoxElement IsEditable(this ComboBoxElement el, bool editable = true) =>
         el with { IsEditable = editable };
-
-    /// <inheritdoc cref="IsEditable"/>
-    [Obsolete("Use IsEditable() — aligns with WinUI naming (see #268).")]
-    public static ComboBoxElement Editable(this ComboBoxElement el, bool editable = true) =>
-        el.IsEditable(editable);
 
     public static ComboBoxElement Header(this ComboBoxElement el, string header) =>
         el with { Header = header };
@@ -1735,10 +1775,6 @@ public static partial class ElementExtensions
     public static ColorPickerElement ValueRange(this ColorPickerElement el, int minValue, int maxValue) =>
         el with { MinValue = minValue, MaxValue = maxValue };
 
-    /// <inheritdoc cref="IsReadOnly(RatingControlElement, bool)"/>
-    [Obsolete("Use IsReadOnly() — aligns with WinUI naming (see #268).")]
-    public static RatingControlElement ReadOnly(this RatingControlElement el, bool readOnly = true) =>
-        el.IsReadOnly(readOnly);
     // ── InfoBar sugar ───────────────────────────────────────────────
 
     public static InfoBarElement Severity(this InfoBarElement el, InfoBarSeverity severity) =>
@@ -1756,14 +1792,15 @@ public static partial class ElementExtensions
     public static InfoBarElement Content(this InfoBarElement el, Element content) =>
         el with { Content = content };
 
-    // ── Expander extra sugar (HeaderTemplate, ContentTransitions) ───
+    // ── Expander extra sugar (HeaderContent, ContentTransitions) ───
 
     /// <summary>
     /// Sets an Element header (overrides the string <c>Header</c> from the
-    /// factory). Mirrors WinUI's <c>HeaderTemplate</c> slot.
+    /// factory). The mounted child is assigned to WinUI's <c>Header</c> property,
+    /// not its <c>HeaderTemplate</c> DataTemplate property.
     /// </summary>
-    public static ExpanderElement HeaderTemplate(this ExpanderElement el, Element header) =>
-        el with { HeaderTemplate = header };
+    public static ExpanderElement HeaderContent(this ExpanderElement el, Element header) =>
+        el with { HeaderContent = header };
 
     /// <summary>Custom <c>TransitionCollection</c> applied to the expanding content area.</summary>
     public static ExpanderElement ContentTransitions(this ExpanderElement el, Microsoft.UI.Xaml.Media.Animation.TransitionCollection transitions) =>
@@ -1894,10 +1931,6 @@ public static partial class ElementExtensions
             ColumnSpan: existing?.ColumnSpan ?? 1));
     }
 
-    /// <inheritdoc cref="IsClosable"/>
-    [Obsolete("Use IsClosable() — aligns with WinUI naming (see #268).")]
-    public static InfoBarElement Closable(this InfoBarElement el, bool closable = true) =>
-        el.IsClosable(closable);
     // ── NavigationView sugar ────────────────────────────────────────
 
     public static NavigationViewElement PaneDisplayMode(this NavigationViewElement el, NavigationViewPaneDisplayMode mode) =>
@@ -2110,6 +2143,10 @@ public static partial class ElementExtensions
     public static TitleBarElement Content(this TitleBarElement el, Element content) =>
         el with { Content = content };
 
+    /// <summary>Sets the leading-edge header slot (typically navigation or contextual controls).</summary>
+    public static TitleBarElement LeftHeader(this TitleBarElement el, Element leftHeader) =>
+        el with { LeftHeader = leftHeader };
+
     /// <summary>Sets the trailing-edge content slot (typically a profile / settings element).</summary>
     public static TitleBarElement RightHeader(this TitleBarElement el, Element rightHeader) =>
         el with { RightHeader = rightHeader };
@@ -2213,11 +2250,6 @@ public static partial class ElementExtensions
     public static ProgressRingElement IsActive(this ProgressRingElement el, bool active = true) =>
         el with { IsActive = active };
 
-    /// <inheritdoc cref="IsActive"/>
-    [Obsolete("Use IsActive() — aligns with WinUI naming (see #268).")]
-    public static ProgressRingElement Active(this ProgressRingElement el, bool active = true) =>
-        el.IsActive(active);
-
     // ── PersonPicture sugar ─────────────────────────────────────────
 
     public static PersonPictureElement DisplayName(this PersonPictureElement el, string name) =>
@@ -2293,19 +2325,14 @@ public static partial class ElementExtensions
     public static TabViewElement FillContentArea(this TabViewElement el, bool fill = true) =>
         el with { FillContentArea = fill };
 
-    /// <inheritdoc cref="IsAddTabButtonVisible"/>
-    [Obsolete("Use IsAddTabButtonVisible() — aligns with WinUI naming (see #268).")]
-    public static TabViewElement IsAddButtonVisible(this TabViewElement el, bool visible = true) =>
-        el.IsAddTabButtonVisible(visible);
-
-    /// <inheritdoc cref="IsAddTabButtonVisible"/>
-    [Obsolete("Use IsAddTabButtonVisible() — aligns with WinUI naming (see #268).")]
-    public static TabViewElement ShowAddButton(this TabViewElement el, bool visible = true) =>
-        el.IsAddTabButtonVisible(visible);
     // ── Key ─────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Assigns a stable reconciliation key. Reuses the element when it already holds
+    /// the same string reference; otherwise returns an immutable copy.
+    /// </summary>
     public static T WithKey<T>(this T el, string key) where T : Element =>
-        el with { Key = key };
+        ReferenceEquals(el.Key, key) ? el : el with { Key = key };
 
     /// <summary>
     /// Assigns the stable identity from an <see cref="IReactorKeyed"/> data
@@ -2323,7 +2350,7 @@ public static partial class ElementExtensions
         where TKey : IReactorKeyed
     {
         ArgumentNullException.ThrowIfNull(item);
-        return el with { Key = item.Key };
+        return el.WithKey(item.Key);
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -2621,6 +2648,9 @@ public static partial class ElementExtensions
     public static TemplatedFlipViewElement<T> Set<T>(this TemplatedFlipViewElement<T> el, Action<WinUI.FlipView> configure) =>
         el with { Setters = [.. el.Setters, configure] };
 
+    public static TemplatedTreeViewElement<T> Set<T>(this TemplatedTreeViewElement<T> el, Action<WinUI.TreeView> configure) =>
+        el with { Setters = [.. el.Setters, configure] };
+
     // ── Shape convenience modifiers ─────────────────────────────────
 
     public static RectangleElement Fill(this RectangleElement el, Brush brush) =>
@@ -2649,11 +2679,6 @@ public static partial class ElementExtensions
     /// <summary>Sets whether the Popup closes on outside interaction.</summary>
     public static PopupElement IsLightDismissEnabled(this PopupElement el, bool enabled = true) =>
         el with { IsLightDismissEnabled = enabled };
-
-    /// <inheritdoc cref="IsLightDismissEnabled"/>
-    [Obsolete("Use IsLightDismissEnabled() — aligns with WinUI naming (see #268).")]
-    public static PopupElement LightDismiss(this PopupElement el, bool enabled = true) =>
-        el.IsLightDismissEnabled(enabled);
 
     public static PopupElement Offset(this PopupElement el, double horizontal, double vertical) =>
         el with { HorizontalOffset = horizontal, VerticalOffset = vertical };
@@ -3038,16 +3063,6 @@ public static partial class ElementExtensions
     public static T OnAccessKeyDisplayRequested<T>(this T el, Action<UIElement, Microsoft.UI.Xaml.Input.AccessKeyDisplayRequestedEventArgs> handler) where T : Element =>
         Modify(el, new ElementModifiers { OnAccessKeyDisplayRequested = handler });
 
-    /// <inheritdoc cref="OnAccessKeyDisplayRequested{T}(T, Action)"/>
-    [Obsolete("Use OnAccessKeyDisplayRequested. See #260.")]
-    public static T AccessKeyDisplayRequested<T>(this T el, Action handler) where T : Element =>
-        OnAccessKeyDisplayRequested(el, handler);
-
-    /// <inheritdoc cref="OnAccessKeyDisplayRequested{T}(T, Action{UIElement, Microsoft.UI.Xaml.Input.AccessKeyDisplayRequestedEventArgs})"/>
-    [Obsolete("Use OnAccessKeyDisplayRequested. See #260.")]
-    public static T AccessKeyDisplayRequested<T>(this T el, Action<UIElement, Microsoft.UI.Xaml.Input.AccessKeyDisplayRequestedEventArgs> handler) where T : Element =>
-        OnAccessKeyDisplayRequested(el, handler);
-
     /// <summary>
     /// Binds this element to an imperative <see cref="Microsoft.UI.Reactor.Input.ElementRef"/>.
     /// Obtain the ref from <c>ctx.UseElementFocus()</c> (or construct one manually) and use
@@ -3340,24 +3355,20 @@ public static partial class ElementExtensions
     private static T Modify<T>(T el, ElementModifiers mods) where T : Element =>
         el with { Modifiers = el.Modifiers is not null ? el.Modifiers.Merge(mods) : mods };
 
-    // #165/#157 — bucket-level merge entry points for pure-layout / pure-visual
-    // fluent modifiers. Routing through these avoids allocating a throwaway parent
-    // ElementModifiers (and the bucket sub-record its init shim builds) on every
-    // chained call: `.Margin().Width().Foreground()` merges the delta straight into
-    // the Layout / Visual slot instead of constructing a temporary ElementModifiers
-    // per step. Semantics are identical to Modify(el, new ElementModifiers { <field> }):
-    // ElementModifiers.Merge copies every non-bucket field as `other.X ?? X` (i.e.
-    // unchanged) when only a bucket is supplied, and merges the bucket with the same
-    // `other ?? this` precedence used here.
-    private static T ModifyLayout<T>(T el, LayoutModifiers delta) where T : Element
+    // Callers copy only the fields they set, preserving the existing layout without
+    // allocating a temporary delta. The parent and concrete element stay immutable.
+    private static T WithLayout<T>(T el, LayoutModifiers layout) where T : Element
     {
         var mods = el.Modifiers;
-        if (mods is null)
-            return el with { Modifiers = new ElementModifiers { Layout = delta } };
-        var merged = mods.Layout is not null ? mods.Layout.Merge(delta) : delta;
-        return el with { Modifiers = mods with { Layout = merged } };
+        return el with
+        {
+            Modifiers = mods is not null
+                ? mods with { Layout = layout }
+                : new ElementModifiers { Layout = layout },
+        };
     }
 
+    // Merge visual deltas directly into the bucket, without a temporary parent.
     private static T ModifyVisual<T>(T el, VisualModifiers delta) where T : Element
     {
         var mods = el.Modifiers;

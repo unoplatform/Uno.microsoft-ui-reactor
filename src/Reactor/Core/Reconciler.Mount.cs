@@ -33,20 +33,22 @@ public sealed partial class Reconciler
     // <snippet:mount-phase>
     public UIElement? Mount(Element element, Action requestRerender)
     {
-        // Unwrap legacy ModifiedElement (backward compat)
+        // Component effects run once the outermost entry has applied the whole tree.
+        bool outermost = _entryDepth == 0 && _effectHold == 0;
+        var control = MountTree(element, requestRerender);
+        if (outermost) RunQueuedEffects();
+        return control;
+    }
+
+    private UIElement? MountTree(Element element, Action requestRerender)
+    {
         ElementModifiers? modifiers = element.Modifiers;
-        if (element is ModifiedElement mod)
-        {
-            modifiers = mod.WrappedModifiers;
-            if (mod.Inner.Modifiers is not null)
-                modifiers = modifiers.Merge(mod.Inner.Modifiers);
-            element = mod.Inner;
-        }
         // </snippet:mount-phase>
 
         // A direct Mount from outside is an outermost frame for render-error propagation
         // (issue #1291), like a top-level Reconcile; recursive mounts just count.
-        using var entryFrame = EnterFrame();
+        using var entryFrame = EnterFrame(Diagnostics.ReactorPerfTrace.ReconcileEntries.Mount, element);
+        int mountFrame = ++_mountFrames;
         // Where this mount's completed roots start, while an ErrorBoundary records them.
         int boundaryRootsStart = _boundaryMountRoots?.Count ?? -1;
 
@@ -69,6 +71,8 @@ public sealed partial class Reconciler
             ? ownTheme : prevAmbientTheme;
 
         UIElement? control;
+        // Issue #965 — whether the control was created for this element (see ApplyModifiers).
+        bool ownsControl = false;
         // A per-host RegisterType callback may return the control it mounted for a child
         // element; that control already describes the child (see ForwardsAnotherElement).
         bool registeredType = false;
@@ -78,6 +82,15 @@ public sealed partial class Reconciler
         if (pushedStagger)
             PushStaggerScope(element.StaggerConfig!.Delay);
         var prevReconcilingElement = _reconcilingElement;
+        var outerRent = _rentContext;
+        _rentContext = ForMount(element, modifiers, outerRent);
+        var outerVisualLaneRental = _visualLaneRental;
+        _visualLaneRental = null;
+        FrameworkElement? visualLaneRental = null;
+        // A keyed Memo or flyout decorator mounts what it wraps one layer deeper on the same
+        // control; anything else starts the elements it mounts at depth 0 (see FlyoutLayer).
+        int sharedLayerDepth = _sharedLayerDepth;
+        _sharedLayerDepth = WrapsSharedLayer(element) ? sharedLayerDepth + 1 : 0;
         try
         {
         // The innermost element being mounted owns any virtualized-host context capture
@@ -99,17 +112,26 @@ public sealed partial class Reconciler
         // _v1Handlers on first hit so arm 1 catches it next time.
         if (_v1Handlers.TryGet(element.GetType(), out var v1Entry))
         {
-            control = v1Entry.Mount(element, requestRerender, this);
+            // A keyed Memo is transparent only through the built-in arm 4. A handler registered for
+            // one is app code that may write a facade on the control its child rents.
+            if ((_rentContext.Candidate && MayUseAppHandler(element.GetType())) || _rentContext.Transparent)
+                _rentContext = _rentContext with { Candidate = false, Transparent = false };
+            control = MountV1Tracked(v1Entry, element, requestRerender);
+            ownsControl = v1Entry.OwnsControl(element);
         }
         // Registered types checked first
         else if (_typeRegistry.TryGetValue(element.GetType(), out var reg))
         {
+            _rentContext = _rentContext with { Candidate = false, Transparent = false };
             control = reg.Mount(element, requestRerender, this);
             registeredType = true;
         }
         else if (TryResolveFromControlRegistry(element.GetType(), out v1Entry))
         {
-            control = v1Entry.Mount(element, requestRerender, this);
+            if ((_rentContext.Candidate && MayUseAppHandler(element.GetType())) || _rentContext.Transparent)
+                _rentContext = _rentContext with { Candidate = false, Transparent = false };
+            control = MountV1Tracked(v1Entry, element, requestRerender);
+            ownsControl = v1Entry.OwnsControl(element);
         }
         else
         {
@@ -127,7 +149,7 @@ public sealed partial class Reconciler
             // factory output) when it changes, so the mounted inner is never re-derived from
             // the old factory. Any modifiers on the wrapper itself are applied by the
             // post-dispatch ApplyModifiers below, exactly like any other element.
-            KeyedMemoElement km => Mount(WithWrapperKey(km.Factory() ?? EmptyElement.Instance, km.Key), requestRerender),
+            KeyedMemoElement km => MountKeyedMemo(km, requestRerender),
             // EmptyElement is a no-op sentinel — callers (Reconcile, panel
             // children loops, ChildReconciler) already filter it before
             // reaching Mount, but MountContext.MountChild does not, so a V1
@@ -136,11 +158,25 @@ public sealed partial class Reconciler
             EmptyElement => null,
             _ => ThrowNoHandlerRegistered(element),
         };
+        // Composition primitives mount their own Border wrapper; a keyed memo is transparent.
+        ownsControl = element is ErrorBoundaryElement or ComponentElement or FuncElement or MemoElement;
         }
+        _sharedLayerDepth = sharedLayerDepth;
 
         if (control is not null)
         {
             DebugUIElementsCreated++;
+            // Count only a control created for this element: a transparent keyed Memo, a
+            // flyout decorator wrapping its target, or a RegisterType callback forwarding a
+            // child hands back a control its inner Mount already counted. Forwarding is only
+            // detectable while source publishing is on; guarded inline (as below) so ILC folds
+            // the publisher out of a build without Reactor.DevtoolsSupport.
+            if (Diagnostics.ReactorPerfTrace.ComponentEnabled
+                && (ownsControl || registeredType
+                    && !(global::Microsoft.UI.Reactor.Hosting.ReactorFeatures.DevtoolsSupported
+                        && Diagnostics.ReactorSourcePublisher.IsEnabled
+                        && ForwardsAnotherElement(control, element))))
+                Diagnostics.ComponentPerfTally.AddChanges(1);
             // Highlight capture is gated by the flag, not just by list
             // existence: the list is allocated lazily on first flag-on and
             // never freed afterward, so a non-null check would keep
@@ -166,7 +202,7 @@ public sealed partial class Reconciler
 
         // Apply inline modifiers after mounting
         if (modifiers is not null && control is FrameworkElement fe)
-            ApplyModifiers(fe, modifiers, requestRerender);
+            ApplyModifiers(fe, modifiers, requestRerender, ownsControl);
         if (control is FrameworkElement dragFe)
             ApplyDragAttached(dragFe, element.GetAttached<DragAttached>());
         // Issue #1262 — bind a `.Validate(field, value, …)` verdict to the control's
@@ -203,7 +239,7 @@ public sealed partial class Reconciler
         // clients that read AutomationProperties.Name directly don't see an
         // empty string on a Button("Save", …). Author-supplied names win.
         if (control is FrameworkElement captionFe)
-            ApplyDefaultAutomationName(captionFe, ResolveCaptionForElement(element));
+            ApplyDefaultAutomationName(captionFe, AccessibilityApplier.ResolveCaptionForElement(element));
 
         // Apply theme-resource bindings (ThemeRef → resolved Brush from WinUI resources)
         if (element.ThemeBindings is not null && control is FrameworkElement thFe)
@@ -213,9 +249,15 @@ public sealed partial class Reconciler
         if (element.ResourceOverrides is not null && control is FrameworkElement resFe)
             ApplyResourceOverrides(resFe, null, element.ResourceOverrides, _ambientRequestedTheme);
 
+        // A transparent layer (a keyed Memo, a flyout over its target) mounts over the control its
+        // inner element just claimed implicit keys on. Those claims move one slot inward, so the
+        // outermost layer is slot 0, as Update counts it (spec 066 §6.1).
+        if (control is not null)
+            ShiftForwardedClaims(control, mountFrame, layer: element);
+
         // Apply transitions after mounting (runs after .Set() callbacks)
         if (control is not null && (element.ImplicitTransitions is not null || element.ThemeTransitions is not null))
-            ApplyTransitions(control, element.ImplicitTransitions, element.ThemeTransitions);
+            ApplyTransitions(control, null, element.ImplicitTransitions, element.ThemeTransitions);
 
         // Apply Composition-layer layout animation (implicit Offset/Size animation on Visual)
         if (control is not null && element.LayoutAnimation is not null)
@@ -223,22 +265,41 @@ public sealed partial class Reconciler
 
         // Apply compositor property animation (.Animate() modifier)
         if (control is not null && element.AnimationConfig is not null)
-            ApplyPropertyAnimation(control, element.AnimationConfig, element.LayoutAnimation);
+            ApplyPropertyAnimation(control, element.AnimationConfig);
+
+        if (control is not null && (element.ImplicitTransitions is not null || element.LayoutAnimation is not null
+            || element.AnimationConfig is not null))
+            StampImplicitClaims(control, mountFrame, element);
 
         // Apply enter transition (.Transition() modifier)
         if (control is not null && element.ElementTransition is not null)
         {
             var (staggerIdx, staggerDly) = ConsumeStaggerIndex();
-            ApplyEnterTransition(control, element.ElementTransition, staggerIdx, staggerDly);
+            ApplyEnterTransition(control, element.ElementTransition, staggerIdx, staggerDly, this);
+            // A keyed Memo shares its factory output's control and tag, so the exit paths read its
+            // declaration from the control's state (#1663).
+            if (element is KeyedMemoElement && element.ElementTransition.GetExitTransition() is not null)
+            {
+                var memoState = GetOrCreateReactorState(control);
+                memoState.MemoTransition = element.ElementTransition;
+                // Layers mount inside out, so a flyout already recorded on the shared control is inside the Memo.
+                memoState.MemoWrapsDecorator = memoState.DecoratorElement is not null;
+            }
         }
+
+        // A flyout that records itself after a keyed Memo's exit wraps that Memo.
+        if (IsFlyoutDecorator(element)
+            && control?.GetValue(ReactorAttached.StateProperty) is ReactorState { MemoTransition: not null } wrappedMemo
+            && ReferenceEquals(wrappedMemo.DecoratorElement, element))
+            wrappedMemo.MemoWrapsDecorator = false;
 
         // Apply interaction states (.InteractionStates() modifier)
         if (control is not null && element.InteractionStates is not null)
-            ApplyInteractionStates(control, element.InteractionStates);
+            InteractionStateApplier.ApplyInteractionStates(control, element.InteractionStates);
 
         // Apply keyframe animations (.Keyframes() modifier)
         if (control is not null && element.KeyframeAnimations is not null)
-            ApplyKeyframeAnimations(control, element.KeyframeAnimations);
+            ApplyKeyframeAnimations(control, element.KeyframeAnimations, this);
 
         // Apply scroll-linked expression animations (.ScrollLinked() modifier)
         if (control is not null && element.ScrollAnimation is not null)
@@ -256,6 +317,10 @@ public sealed partial class Reconciler
         finally
         {
             _reconcilingElement = prevReconcilingElement;
+            _sharedLayerDepth = sharedLayerDepth;
+            _rentContext = outerRent;
+            visualLaneRental = _visualLaneRental;
+            _visualLaneRental = outerVisualLaneRental;
             if (pushedStagger)
                 PopStaggerScope();
             if (ctxCount > 0)
@@ -264,6 +329,27 @@ public sealed partial class Reconciler
         }
 
         NoteMountCompleted(boundaryRootsStart, control);
+        if (visualLaneRental is not null) ElementPool.SyncOpacityWhenLoaded(visualLaneRental);
+        if (control is not null && _modifierMountParent is not null
+            && ReferenceEquals(prevReconcilingElement, _modifierMountParent))
+            (_modifierMounts ??= []).Add((control, element));
+        return control;
+    }
+
+    // Issue #1920: records whether the handler pushed context values through MountContext.
+    private UIElement MountV1Tracked(IV1HandlerEntry entry, Element element, Action requestRerender)
+    {
+        var dispatch = BeginHandlerDispatch(null);
+        UIElement? control = null;
+        try { return control = entry.Mount(element, requestRerender, this); }
+        finally { EndHandlerDispatch(dispatch, control); }
+    }
+
+    private UIElement? MountKeyedMemo(KeyedMemoElement memo, Action requestRerender)
+    {
+        var inner = WithWrapperKey(memo.Factory() ?? EmptyElement.Instance, memo.Key);
+        var control = Mount(inner, requestRerender);
+        if (control is not null) RecordModifierTarget(control, memo, inner);
         return control;
     }
 
@@ -399,7 +485,7 @@ public sealed partial class Reconciler
 
         var name = type.Name;
         var tick = name.IndexOf('`');
-        sb.Append(tick >= 0 ? name.Substring(0, tick) : name);
+        sb.Append(name, 0, tick >= 0 ? tick : name.Length);
 
         if (end <= start) return;
 
@@ -432,7 +518,7 @@ public sealed partial class Reconciler
 
     internal static bool EnsureNumberBoxImmediateTextBoxWiring(WinUI.NumberBox box)
     {
-        var payload = GetOrCreateControlEventPayload<V1Protocol.NumberBoxEventPayload>(box);
+        var payload = ModifierEvents.GetOrCreateControlEventPayload<V1Protocol.NumberBoxEventPayload>(box);
         if (payload.ImmediateInnerWired) return true;
 
         box.ApplyTemplate();
@@ -640,53 +726,6 @@ public sealed partial class Reconciler
         return btn;
     }
 
-
-    // Legacy TreeViewNodeData.ContentElement reads — the property is [Obsolete]
-    // in favor of typed TreeView<T> (issue #447) but the path stays functional
-    // for back-compat, so suppress CS0618 at the internal use sites.
-#pragma warning disable CS0618
-    private static bool HasAnyContentElement(TreeViewNodeData[] nodes)
-    {
-        foreach (var node in nodes)
-        {
-            if (node.ContentElement is not null) return true;
-            if (node.Children is not null && HasAnyContentElement(node.Children)) return true;
-        }
-        return false;
-    }
-
-    private WinUI.TreeViewNode CreateTreeNode(TreeViewNodeData data, bool mountElements, Action requestRerender)
-    {
-        var node = new WinUI.TreeViewNode { IsExpanded = data.IsExpanded };
-
-        if (mountElements && data.ContentElement is not null)
-        {
-            // Mount the Element and store the UIElement as Content.
-            // The ContentControl template will display it via ContentPresenter.
-            var ctrl = Mount(data.ContentElement, requestRerender);
-            node.Content = ctrl;
-        }
-        else
-        {
-            node.Content = data;
-        }
-
-        if (data.Children is not null)
-            foreach (var child in data.Children)
-                node.Children.Add(CreateTreeNode(child, mountElements, requestRerender));
-        return node;
-    }
-#pragma warning restore CS0618
-
-    /// <summary>Backward-compatible overload for non-ContentElement code paths.</summary>
-    private static WinUI.TreeViewNode CreateTreeNode(TreeViewNodeData data)
-    {
-        var node = new WinUI.TreeViewNode { Content = data, IsExpanded = data.IsExpanded };
-        if (data.Children is not null)
-            foreach (var child in data.Children) node.Children.Add(CreateTreeNode(child));
-        return node;
-    }
-
     // ── Typed, data-driven TreeView<T> ───────────────────────────────────
     // Mount/Update bodies relocated to Reconciler.TemplatedTree.cs (spec 047 §14).
 
@@ -699,6 +738,9 @@ public sealed partial class Reconciler
     // realize/recycle handler; also reused 1:1 by Reconciler.KeyedItemsBinding.cs.
     internal void HandleTemplatedContainerContentChanging(object sender, ContainerContentChangingEventArgs args, Action requestRerender)
     {
+        // A container recycled or re-realized for another row drops its previous row's pending
+        // ambient-enter check, so it isn't left concealed or replays that row's fade (#1680).
+        CancelOpacityRestart(args.ItemContainer);
         if (args.InRecycleQueue)
         {
             // Issue #951 — drop any name this container carried for its
@@ -710,6 +752,7 @@ public sealed partial class Reconciler
         }
 
         args.Handled = true;
+        if (AreListRowsUnmounted((WinUI.ListViewBase)sender)) return;
         // §14 Phase 3 close-out: prefer the descriptor-stashed view source
         // (TemplatedItems<> strategy path) over the legacy element-based
         // fallback. The two implementations are interchangeable through
@@ -742,7 +785,7 @@ public sealed partial class Reconciler
             if (args.Item is ReactorRow row && row.PendingEnterAnimation is { } kind)
             {
                 row.PendingEnterAnimation = null;
-                ApplyAmbientEnterAnimation(args.ItemContainer, kind);
+                ApplyAmbientEnterAnimation(args.ItemContainer, kind, this);
             }
         }
     }
@@ -804,26 +847,27 @@ public sealed partial class Reconciler
     /// developer's <c>.Transition(...)</c> modifier still wins when set —
     /// this only fires when no per-element transition has been declared.
     /// </summary>
-    internal static void ApplyAmbientEnterAnimation(UIElement container, AnimationKind kind)
+    internal static void ApplyAmbientEnterAnimation(UIElement container, AnimationKind kind, Reconciler? owner)
     {
         var curve = AnimationKindMap.ToCurve(kind);
         if (curve is null) return;
+        // The fade takes the opacity channel, so a pending opacity restart must not replace it (#1669).
+        CancelOpacityRestart(container);
 
         try
         {
-            var visual = global::Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(container);
+            var visual = AnimationHelper.GetElementVisual(container);
             var compositor = visual.Compositor;
 
             // Set initial state, then animate to final. Opacity carries the
-            // fade-in; a small Y offset carries the slide-up so the row
+            // fade-in, to the container's own opacity like .Transition(Fade);
+            // a small Y offset carries the slide-up so the row
             // visibly emerges rather than just appearing. Both targets use
             // the same curve so they stay phase-locked.
-            visual.Opacity = 0f;
             var prevOffset = visual.Offset;
             visual.Offset = new global::System.Numerics.Vector3(prevOffset.X, prevOffset.Y + 12f, prevOffset.Z);
 
-            var opacityAnim = AnimationHelper.CreateScalarTargetAnimation(compositor, 1.0f, curve);
-            visual.StartAnimation("Opacity", opacityAnim);
+            StartEnterFade(container, visual, compositor, curve, TimeSpan.Zero, owner);
 
             var offsetAnim = AnimationHelper.CreateVector3TargetAnimation(compositor, prevOffset, curve);
             visual.StartAnimation("Offset", offsetAnim);
@@ -845,7 +889,8 @@ public sealed partial class Reconciler
         // Whether the wrapper ended up with a child (the real one or the fallback); only a
         // mount that escapes before then leaves something to discard in the finally.
         bool settled = false;
-        _errorBoundaryDepth++;
+        var node = new ErrorBoundaryNode();
+        var previousBoundary = EnterBoundary(node, eb, wrapper, requestRerender);
         try
         {
             renderedElement = eb.Child;
@@ -862,13 +907,14 @@ public sealed partial class Reconciler
             // #1291), then mount the fallback under the enclosing record.
             _boundaryMountJournal = record.OuterJournal;
             RollBackBoundaryMount(record, attachedChild: null);
+            _currentBoundary = node.Outer;
             renderedElement = eb.Fallback(ex);
             wrapper.Child = Mount(renderedElement, requestRerender);
             settled = true;
         }
         finally
         {
-            _errorBoundaryDepth--;
+            ExitBoundary(node, previousBoundary);
             // An exception escaping the boundary (a declined propagation, or a failing
             // fallback) discards what it left as well. Best effort: the escaping exception wins.
             if (!settled && HasBoundaryMountLeftovers(record))
@@ -876,13 +922,11 @@ public sealed partial class Reconciler
             EndBoundaryMount(record);
         }
 
-        _errorBoundaryNodes[wrapper] = new ErrorBoundaryNode
-        {
-            ChildElement = eb.Child,
-            RenderedElement = renderedElement,
-            CaughtException = caughtEx,
-            Fallback = eb.Fallback,
-        };
+        node.ChildElement = eb.Child;
+        node.RenderedElement = renderedElement;
+        node.CaughtException = caughtEx;
+        node.Fallback = eb.Fallback;
+        _errorBoundaryNodes[wrapper] = node;
         _boundaryMountJournal?.Add(wrapper);
 
         // Spec 010 — composition wrappers carry the DSL call site too. Without this
@@ -910,11 +954,14 @@ public sealed partial class Reconciler
             Component = component, RenderedElement = null, Element = compElement,
             PreviousProps = compElement.Props,
         };
+        node.Wrapper = wrapper;
         _componentNodes[wrapper] = node;
         _boundaryMountJournal?.Add(wrapper);
+        // Perf span: Render() and the subtree mount (spans close on every exit).
+        using var perfSpan = BeginPerfComponentSpan(node, compElement, Diagnostics.ComponentRenderTrace.Reasons.Mount);
 
-        // Pass the component's own wrapped rerender to children so that child state
-        // changes propagate SelfTriggered up through all component ancestors.
+        // Children are mounted with the component's own rerender callback, which marks only
+        // the component that set state (see Reconciler.ScopedRender.cs).
         var componentRerender = CreateComponentRerender(node, requestRerender);
 
         bool traceRendered = Diagnostics.ComponentRenderTrace.IsEnabled;
@@ -923,6 +970,7 @@ public sealed partial class Reconciler
         bool renderReported = false;
         Element childElement;
         bool inEffects = false;
+        int render = BeginNodeRender(node);
         try
         {
             component.Context.BeginRender(componentRerender, _contextScope, Owner);
@@ -931,7 +979,8 @@ public sealed partial class Reconciler
                 childElement = ValidationRenderScope.ApplyProvide(component.Render());
             }
             inEffects = true;
-            component.Context.FlushEffects();
+            component.Context.FlushRenderEffects();
+            QueueEffects(node, render);
         }
         // Inside an ErrorBoundary — or a fatal exception the fallback arm below won't take:
         // name the failing component, then rethrow unchanged (see ReconcileComponent). An
@@ -995,11 +1044,14 @@ public sealed partial class Reconciler
         {
             Context = ctx, RenderedElement = null, Element = funcElement,
         };
+        node.Wrapper = wrapper;
         _componentNodes[wrapper] = node;
         _boundaryMountJournal?.Add(wrapper);
+        // Perf span: Render() and the subtree mount (spans close on every exit).
+        using var perfSpan = BeginPerfComponentSpan(node, funcElement, Diagnostics.ComponentRenderTrace.Reasons.Mount);
 
-        // Pass the component's own wrapped rerender to children so that child state
-        // changes propagate SelfTriggered up through all component ancestors.
+        // Children are mounted with the component's own rerender callback, which marks only
+        // the component that set state (see Reconciler.ScopedRender.cs).
         var componentRerender = CreateComponentRerender(node, requestRerender);
 
         bool traceRendered = Diagnostics.ComponentRenderTrace.IsEnabled;
@@ -1008,6 +1060,7 @@ public sealed partial class Reconciler
         bool renderReported = false;
         Element childElement;
         bool inEffects = false;
+        int render = BeginNodeRender(node);
         try
         {
             ctx.BeginRender(componentRerender, _contextScope, Owner);
@@ -1016,7 +1069,8 @@ public sealed partial class Reconciler
                 childElement = ValidationRenderScope.ApplyProvide(funcElement.RenderFunc(ctx));
             }
             inEffects = true;
-            ctx.FlushEffects();
+            ctx.FlushRenderEffects();
+            QueueEffects(node, render);
         }
         // Inside an ErrorBoundary — or a fatal exception the fallback arm below won't take:
         // name the failing component, then rethrow unchanged (see ReconcileComponent). An
@@ -1079,11 +1133,14 @@ public sealed partial class Reconciler
             Context = ctx, RenderedElement = null, Element = memoElement,
             MemoDependencies = memoElement.Dependencies,
         };
+        node.Wrapper = wrapper;
         _componentNodes[wrapper] = node;
         _boundaryMountJournal?.Add(wrapper);
+        // Perf span: Render() and the subtree mount (spans close on every exit).
+        using var perfSpan = BeginPerfComponentSpan(node, memoElement, Diagnostics.ComponentRenderTrace.Reasons.Mount);
 
-        // Pass the component's own wrapped rerender to children so that child state
-        // changes propagate SelfTriggered up through all component ancestors.
+        // Children are mounted with the component's own rerender callback, which marks only
+        // the component that set state (see Reconciler.ScopedRender.cs).
         var componentRerender = CreateComponentRerender(node, requestRerender);
 
         bool traceRendered = Diagnostics.ComponentRenderTrace.IsEnabled;
@@ -1092,6 +1149,7 @@ public sealed partial class Reconciler
         bool renderReported = false;
         Element childElement;
         bool inEffects = false;
+        int render = BeginNodeRender(node);
         try
         {
             ctx.BeginRender(componentRerender, _contextScope, Owner);
@@ -1100,7 +1158,8 @@ public sealed partial class Reconciler
                 childElement = ValidationRenderScope.ApplyProvide(memoElement.RenderFunc(ctx));
             }
             inEffects = true;
-            ctx.FlushEffects();
+            ctx.FlushRenderEffects();
+            QueueEffects(node, render);
         }
         // Inside an ErrorBoundary — or a fatal exception the fallback arm below won't take:
         // name the failing component, then rethrow unchanged (see ReconcileComponent). An

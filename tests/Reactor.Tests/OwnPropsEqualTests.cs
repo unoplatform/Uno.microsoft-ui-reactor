@@ -101,16 +101,16 @@ public class OwnPropsEqualTests
     }
 
     [Fact]
-    public void GridElement_DifferentDefinitionInstance_NotEqual()
+    public void GridElement_DefinitionsCompareByTrackValue()
     {
-        // GridDefinition is compared by reference — two structurally equal
-        // definitions are intentionally treated as different so the reconciler
-        // rebuilds the Grid.RowDefinitions / ColumnDefinitions tracks. Bug
-        // this catches: a regression to value equality would skip rebuilding
-        // tracks even though the author re-allocated the definition.
+        // Grid(columns, rows, ...) allocates a new GridDefinition every render, so definitions compare
+        // by their tracks: equal tracks are equal (no rebuild of RowDefinitions / ColumnDefinitions),
+        // a changed track is not.
         var a = new ReactorCore.GridElement(new GridDefinition(["*"], ["*"]), NoChildren);
         var b = new ReactorCore.GridElement(new GridDefinition(["*"], ["*"]), NoChildren);
-        Assert.False(Element.OwnPropsEqual(a, b));
+        var c = new ReactorCore.GridElement(new GridDefinition(["Auto"], ["*"]), NoChildren);
+        Assert.True(Element.OwnPropsEqual(a, b));
+        Assert.False(Element.OwnPropsEqual(a, c));
     }
 
     [Theory]
@@ -384,14 +384,6 @@ public class OwnPropsEqualTests
         Assert.True(Element.OwnPropsEqual(a, b));
     }
 
-    [Fact]
-    public void ModifiedElement_AlwaysEqual()
-    {
-        var a = new ModifiedElement(new EmptyElement(), new ElementModifiers());
-        var b = new ModifiedElement(new EmptyElement(), new ElementModifiers { Margin = new Thickness(4) });
-        Assert.True(Element.OwnPropsEqual(a, b));
-    }
-
     // ────────────────────────────────────────────────────────────────────
     // TitleBar / Popup — explicit own-props (Title, Subtitle, button flags,
     // IsOpen) drive visible chrome state, so this arm matters
@@ -432,12 +424,12 @@ public class OwnPropsEqualTests
     [Fact]
     public void TitleBarElement_DescendantChange_DoesNotFlashChrome()
     {
-        // Pinning the comment in the source: Content / RightHeader are
+        // Pinning the comment in the source: Content / LeftHeader / RightHeader are
         // *not* own-props and changing them must leave OwnPropsEqual=true,
         // because they recurse as children. If a future change added Content
         // to the comparison, every descendant edit would flash the chrome.
         var a = new TitleBarElement("App") { Content = new EmptyElement() };
-        var b = new TitleBarElement("App") { Content = new GroupElement(NoChildren), RightHeader = new EmptyElement() };
+        var b = new TitleBarElement("App") { Content = new GroupElement(NoChildren), LeftHeader = new EmptyElement(), RightHeader = new EmptyElement() };
         Assert.True(Element.OwnPropsEqual(a, b));
     }
 
