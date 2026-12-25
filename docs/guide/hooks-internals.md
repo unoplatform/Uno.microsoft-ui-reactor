@@ -1,4 +1,10 @@
 
+# Hooks Internals
+
+One description of the storage shape behind every hook — enough to debug a
+`HookOrderException`, predict whether `UseState` returns a stable setter,
+and know when reaching for `UseRef` is correct.
+
 A hook in Microsoft.UI.Reactor (Reactor) is a position. When `Render()` runs, the framework
 counts each hook call in order — `UseState` is slot 0, then `UseEffect`
 is slot 1, then `UseMemo` is slot 2 — and stores whatever each hook
@@ -16,14 +22,8 @@ type check on the slot throws `HookOrderException` because the slot
 that used to hold `ValueHookState<int>` now sees a `EffectHookState`
 asking for its bucket.
 
-# Hooks Internals
-
-This page absorbs the legacy `docs/reference/state-and-hooks.md` and
-sits underneath the surface-level [Hooks](hooks.md) reference. The
-goal is one description of the storage shape behind every hook —
-enough to debug a `HookOrderException`, predict whether `UseState`
-returns a stable setter, and know when reaching for `UseRef` is
-correct.
+This page absorbs the legacy `docs/reference/state-and-hooks.md` and sits
+underneath the surface-level [Hooks](hooks.md) reference.
 
 ## The slot table
 
@@ -132,6 +132,11 @@ stay constant.
 ```csharp
 private Action<T> MakeStateSetter<T>(ValueHookState<T> h)
 {
+    // Keep the captured argument in a separate frame so inline/locked calls
+    // do not allocate a closure before deciding whether marshaling is needed.
+    bool MarshalSetter(T newValue)
+        => MarshalIfOffUIThread("UseState", () => Setter(newValue));
+
     void Setter(T newValue)
     {
         bool changed;
@@ -146,17 +151,19 @@ private Action<T> MakeStateSetter<T>(ValueHookState<T> h)
                     global::System.Diagnostics.Tracing.EventLevel.Verbose,
                     Diagnostics.ReactorEventSource.Keywords.State))
                 Diagnostics.ReactorEventSource.Log.StateChange("UseState", typeof(T).Name, changed);
+            ReportPerfStateChange("UseState", changed);
             if (changed) _requestRerender?.Invoke();
         }
         else
         {
-            if (MarshalIfOffUIThread("UseState", () => Setter(newValue))) return;
+            if (Environment.CurrentManagedThreadId != _uiThreadId && MarshalSetter(newValue)) return;
             changed = !EqualityComparer<T>.Default.Equals(h.Value, newValue);
             if (changed) h.Value = newValue;
             if (Diagnostics.ReactorEventSource.Log.IsEnabled(
                     global::System.Diagnostics.Tracing.EventLevel.Verbose,
                     Diagnostics.ReactorEventSource.Keywords.State))
                 Diagnostics.ReactorEventSource.Log.StateChange("UseState", typeof(T).Name, changed);
+            ReportPerfStateChange("UseState", changed);
             if (changed) _requestRerender?.Invoke();
         }
     }
@@ -171,7 +178,11 @@ reaches its storage directly and never consults `_hooks` again. Calling
 it on a background thread takes the `MarshalIfOffUIThread` branch and
 re-enqueues the setter on the UI dispatcher; calling it from the UI
 thread runs the body inline. (The `threadSafe: true` flavour skips the
-marshal entirely and takes the slot's lock instead.) Either way, the
+marshal entirely and takes the slot's lock instead.) The marshaled
+argument closure is created in a separate slow-path function, only for
+off-thread calls. Inline setters, functional updaters, and reducer
+dispatches do not allocate that closure, including unchanged-value calls.
+Either way, the
 slot is written with the new value, an ETW
 `StateChange` event fires if state-keyword tracing is enabled, and
 `_requestRerender` triggers the host to render again on the next
@@ -210,8 +221,8 @@ previous render's deps (`RenderContext.DepsEqual`
 uses `object.Equals` element-wise),
 and if they differ — or if this is the first render — it stashes the
 old cleanup as `PendingCleanup`, replaces the deps and body, and
-flips `Pending = true`. The reconciler calls `FlushEffectsTraced`
-after commit; flush runs all `PendingCleanup` callbacks first, then
+flips `Pending = true`. The reconciler queues the component and calls
+`FlushEffectsTraced` after the whole pass has committed; flush runs all `PendingCleanup` callbacks first, then
 all `Effect` bodies, both in slot order.
 
 The cleanup-before-body ordering is load-bearing: a `cts.Cancel()` /
@@ -312,11 +323,15 @@ public sealed class PendingScope
 
 `UseObservable<T>(T source)` subscribes the current component to an
 `INotifyPropertyChanged` source and returns *that same instance* back.
-It consumes two slots, not one: a `UseReducer(false)` toggle plus a
-`UseEffect` keyed on `source` that attaches `PropertyChanged` and flips
+It consumes two slots, not one: a `UseReducer(false)` toggle plus an
+effect keyed on `source` that attaches `PropertyChanged` and flips
 the toggle on every notification. Flipping the toggle is what schedules
 the re-render; the component then reads the source's properties
-directly. Cleanup unsubscribes.
+directly. Cleanup unsubscribes. Below the root component that effect is an
+internal kind that runs right after `Render()`, so a change the children
+raise while they mount is heard. A custom hook that subscribes from
+`UseEffect` starts after the commit, so it should read the source once
+more after subscribing, or build on `UseExternalStore`, which does.
 
 `UseExternalStore<TSnapshot>` follows the same ownership model for non-INPC
 stores that expose `subscribe` plus `getSnapshot`. The hook reads the snapshot
@@ -364,7 +379,14 @@ public abstract class Component
     /// <summary>
     /// Controls whether this propless component should re-render when its parent re-renders.
     /// Default: false — propless components only re-render from their own state changes or context changes.
-    /// Override and return true to always re-render when the parent re-renders.
+    /// Override and return true to re-render whenever the parent re-renders and creates this
+    /// component's element again; an element instance the parent hands back unchanged (cached,
+    /// or a pass the parent itself skipped) re-renders it only when a context it reads changed,
+    /// whatever this returns.
+    /// Overriding it is rarely needed: context reads through UseContext are already tracked, and other data
+    /// the component shows belongs in state, a context or an observable. A
+    /// <see cref="Component{TProps}"/> never calls this overload; it uses
+    /// <c>ShouldUpdate(oldProps, newProps)</c>.
     /// </summary>
     protected internal virtual bool ShouldUpdate() => false;
 ```

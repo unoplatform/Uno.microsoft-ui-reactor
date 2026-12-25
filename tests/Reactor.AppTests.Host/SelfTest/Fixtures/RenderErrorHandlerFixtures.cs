@@ -99,6 +99,15 @@ internal static class RenderErrorHandlerFixtures
         public override Element Render() => throw Instance;
     }
 
+    private sealed class SameInstanceEffectThrower : Component
+    {
+        public override Element Render()
+        {
+            UseEffect(() => throw SameInstanceThrower.Instance);
+            return TextBlock("SameInstanceEffect");
+        }
+    }
+
     // Counts live instances via mount/unmount effects.
     private sealed class CountingFallback : Component
     {
@@ -222,6 +231,110 @@ internal static class RenderErrorHandlerFixtures
             H.Check("RenderErrorHandler_NullReturn_HandlerRan", log.Count >= 1, Sources(log));
             H.Check("RenderErrorHandler_NullReturn_BuiltInShown", H.FindTextContaining("\u26A0 Render error") is not null);
         }
+    }
+
+    // ── Built-in fallback with details hidden ───────────────────────────────
+    // The test hosts build with ReactorRenderErrorDetails=true (tests/Directory.Build.props), so
+    // the detailed fallback is the default for every other fixture; these force it off to pin
+    // the shipped default (a Release build with no debugger attached): no handler (or a null
+    // return) shows only the neutral message. Each ends with the same fault under details-on as
+    // a positive control, so a probe that cannot see the exception text cannot pass the
+    // "no details" checks vacuously.
+
+    internal class DetailsHidden_InTreeHidesDetails(Harness h) : SelfTestFixtureBase(h)
+    {
+        public override Task RunAsync() => WithDefault(null, async () =>
+        {
+            using (ErrorFallback.OverrideDetails(false))
+            {
+                var host = H.CreateHost();
+                host.Mount(_ => VStack(Component<ThrowingComponent>(), TextBlock("Sibling")));
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_InTree_NeutralShown", H.FindText(ErrorFallback.SafeMessage) is not null);
+                H.Check("RenderErrorHandler_DetailsHidden_InTree_NoDetails",
+                    H.FindTextContaining(BuiltInMarker) is null && H.FindTextContaining("child render boom") is null);
+                H.Check("RenderErrorHandler_DetailsHidden_InTree_SiblingIntact", H.FindText("Sibling") is not null);
+
+                var log = new List<RenderError>();
+                var nullReturn = H.CreateHost();
+                nullReturn.RenderErrorHandler = Recording(log, _ => null);
+                nullReturn.Mount(_ => VStack(Component<ThrowingComponent>()));
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_NullReturn_HandlerRan", log.Count >= 1, Sources(log));
+                H.Check("RenderErrorHandler_DetailsHidden_NullReturn_NeutralShown", H.FindText(ErrorFallback.SafeMessage) is not null);
+                H.Check("RenderErrorHandler_DetailsHidden_NullReturn_NoDetails",
+                    H.FindTextContaining(BuiltInMarker) is null && H.FindTextContaining("child render boom") is null);
+            }
+
+            using (ErrorFallback.OverrideDetails(true))
+            {
+                var detailed = H.CreateHost();
+                detailed.Mount(_ => VStack(Component<ThrowingComponent>()));
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_InTree_DetailsOnShowsDetails",
+                    H.FindTextContaining("child render boom") is not null && H.FindText(ErrorFallback.SafeMessage) is null);
+            }
+        });
+    }
+
+    internal class DetailsHidden_HostHidesDetails(Harness h) : SelfTestFixtureBase(h)
+    {
+        public override Task RunAsync() => WithDefault(null, async () =>
+        {
+            using (ErrorFallback.OverrideDetails(false))
+            {
+                var host = H.CreateHost();
+                host.Mount(_ => throw new InvalidOperationException("root boom"));
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_Root_NeutralShown", H.FindText(ErrorFallback.SafeMessage) is not null);
+                H.Check("RenderErrorHandler_DetailsHidden_Root_NoDetails",
+                    H.FindTextContaining(BuiltInMarker) is null && H.FindTextContaining("root boom") is null);
+
+                var control = new ReactorHostControl();
+                H.SetContent(control);
+                control.Mount(_ => throw new InvalidOperationException("control root boom"));
+                await Harness.Render(50);
+
+                H.Check("RenderErrorHandler_DetailsHidden_HostControl_NeutralShown", H.FindText(ErrorFallback.SafeMessage) is not null);
+                H.Check("RenderErrorHandler_DetailsHidden_HostControl_NoDetails",
+                    H.FindTextContaining(BuiltInMarker) is null && H.FindTextContaining("control root boom") is null);
+                H.SetContent(null);
+                control.Dispose();
+
+                // The handler stops supplying a fallback after an app fallback was shown: the
+                // built-in panel that replaces (and releases) it is the neutral one too.
+                CountingFallback.Mounts = CountingFallback.Unmounts = 0;
+                bool useAppFallback = true;
+                var switching = H.CreateHost();
+                switching.RenderErrorHandler = _ => useAppFallback ? Component<CountingFallback>() : null;
+                switching.Mount(_ => throw new InvalidOperationException("switching fallback boom"));
+                await Harness.Render();
+                useAppFallback = false;
+                switching.RequestRender();
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_AfterApp_AppFallbackReleased",
+                    CountingFallback.Mounts == 1 && CountingFallback.Unmounts == 1,
+                    $"mounts={CountingFallback.Mounts} unmounts={CountingFallback.Unmounts}");
+                H.Check("RenderErrorHandler_DetailsHidden_AfterApp_NeutralShown", H.FindText(ErrorFallback.SafeMessage) is not null);
+                H.Check("RenderErrorHandler_DetailsHidden_AfterApp_NoDetails",
+                    H.FindTextContaining(BuiltInMarker) is null && H.FindTextContaining("switching fallback boom") is null);
+            }
+
+            using (ErrorFallback.OverrideDetails(true))
+            {
+                var detailed = H.CreateHost();
+                detailed.Mount(_ => throw new InvalidOperationException("root boom"));
+                await Harness.Render();
+
+                H.Check("RenderErrorHandler_DetailsHidden_Root_DetailsOnShowsDetails",
+                    H.FindTextContaining("root boom") is not null && H.FindText(ErrorFallback.SafeMessage) is null);
+            }
+        });
     }
 
     internal class ThrowingHandler_FailsClosed(Harness h) : SelfTestFixtureBase(h)
@@ -569,6 +682,15 @@ internal static class RenderErrorHandlerFixtures
                 H.Check("RenderErrorHandler_Propagate_InTree_NoFallback",
                     H.FindTextContaining(BuiltInMarker) is null && H.FindText("IgnoredBecausePropagated") is null);
                 H.Check("RenderErrorHandler_Propagate_InTree_SiblingIntact", H.FindText("PropagateSibling") is not null);
+
+                // A child's effect runs after the commit, and its failure still goes the same way.
+                unhandled.Clear();
+                host.Mount(_ => VStack(Component<ThrowingEffectComponent>(), TextBlock("PropagateEffectSibling")));
+                await Harness.Render();
+                H.Check("RenderErrorHandler_Propagate_ChildEffect",
+                    unhandled.Count == 1 && unhandled[0].Message == "child effect boom"
+                    && H.FindText("EffectChildRendered") is null && H.FindText("IgnoredBecausePropagated") is null
+                    && H.FindText("PropagateEffectSibling") is not null, $"count={unhandled.Count}");
 
                 unhandled.Clear();
                 var root = H.CreateHost();
@@ -1101,6 +1223,20 @@ internal static class RenderErrorHandlerFixtures
                     }
                 }
                 H.Check("RenderErrorHandler_StandaloneMount_HandlerSawBothPasses", handled == 2, $"handled={handled}");
+
+                // From an effect, which runs after the entry's own frame has closed.
+                handled = 0;
+                using (var effects = new Reconciler())
+                {
+                    int escapes = 0;
+                    for (int pass = 1; pass <= 2; pass++)
+                    {
+                        try { effects.Mount(VStack(Component<SameInstanceEffectThrower>()), () => { }); }
+                        catch (InvalidOperationException ex) when (ReferenceEquals(ex, SameInstanceThrower.Instance)) { escapes++; }
+                    }
+                    H.Check("RenderErrorHandler_StandaloneEffect_HandlerSawBothPasses", handled == 2 && escapes == 2,
+                        $"handled={handled} escapes={escapes}");
+                }
                 return Task.CompletedTask;
             });
         });
@@ -1240,7 +1376,7 @@ internal static class RenderErrorHandlerFixtures
     {
         public override async Task RunAsync()
         {
-            int baseline = Reconciler.InteractionTrackerCountForTests;
+            int baseline = InteractionStateApplier.InteractionTrackerCountForTests;
 
             // App fallback for a failing root (the internal guard), first failure plus retries.
             var host = H.CreateHost();
@@ -1252,8 +1388,8 @@ internal static class RenderErrorHandlerFixtures
                 host.RequestRender();
                 await Harness.Render();
             }
-            H.Check("RenderErrorHandler_SubtreeRollback_Guard", Reconciler.InteractionTrackerCountForTests == baseline,
-                $"baseline={baseline} now={Reconciler.InteractionTrackerCountForTests}");
+            H.Check("RenderErrorHandler_SubtreeRollback_Guard", InteractionStateApplier.InteractionTrackerCountForTests == baseline,
+                $"baseline={baseline} now={InteractionStateApplier.InteractionTrackerCountForTests}");
 
             // Ordinary user ErrorBoundary: mount, then retries (the update path, where the
             // failed retry is a fresh subtree, not part of the boundary's attached child).
@@ -1266,8 +1402,8 @@ internal static class RenderErrorHandlerFixtures
                 await Harness.Render();
             }
             H.Check("RenderErrorHandler_SubtreeRollback_Boundary",
-                Reconciler.InteractionTrackerCountForTests == baseline && H.FindText("InteractiveBoundaryFallback") is not null,
-                $"baseline={baseline} now={Reconciler.InteractionTrackerCountForTests}");
+                InteractionStateApplier.InteractionTrackerCountForTests == baseline && H.FindText("InteractiveBoundaryFallback") is not null,
+                $"baseline={baseline} now={InteractionStateApplier.InteractionTrackerCountForTests}");
 
             // Retry that grows the attached child: the new control lands inside it, so the
             // boundary's own unmount of that child covers it and it is torn down exactly once.
@@ -1288,9 +1424,9 @@ internal static class RenderErrorHandlerFixtures
             growHost.RequestRender();
             await Harness.Render();
             H.Check("RenderErrorHandler_SubtreeRollback_AttachedOnce",
-                Reconciler.InteractionTrackerCountForTests == baseline && s_nativeResources == 0
+                InteractionStateApplier.InteractionTrackerCountForTests == baseline && s_nativeResources == 0
                     && H.FindText("GrowFallback") is not null,
-                $"baseline={baseline} now={Reconciler.InteractionTrackerCountForTests} live={s_nativeResources}");
+                $"baseline={baseline} now={InteractionStateApplier.InteractionTrackerCountForTests} live={s_nativeResources}");
         }
     }
 

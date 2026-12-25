@@ -1,10 +1,15 @@
 
+# Perf Instrumentation
+
+This page covers what Reactor publishes, where to read it, and how to get a
+clean trace.
+
 Microsoft.UI.Reactor (Reactor) publishes a structured account of its internal work — every
-reconcile pass, every component render, every state write, every MCP
-tool call, every effect flush — through one managed
+reconcile pass, every component render, every state write, every
+effect flush — through one managed
 `EventSource` named `Microsoft-UI-Reactor`. Consumers can subscribe to
 the full firehose or to a subset by keyword (just reconcile events,
-just render events, just MCP traffic), and the emission path is
+just render events, just state writes), and the emission path is
 keyword-gated so retail with no consumer attached pays one branch
 and zero allocations per event site. The provider flows through both
 EventPipe (cross-platform, what `dotnet-trace` consumes) and classic
@@ -15,14 +20,9 @@ allocation-heavy mechanism; the managed EventSource lives in
 through both pipes simultaneously with no per-event allocation when
 no consumer is listening.
 
-# Perf Instrumentation
-
-This page covers what Reactor publishes, where to read it, and how to
-get a clean trace. The deeper sampling machinery
-lives in
-[spec 031 (frame-aligned sampling)](https://github.com/microsoft/reactor)
-— this page links to that for the design rationale and focuses on
-what the runtime emits today.
+The deeper sampling machinery lives in [spec 031 (frame-aligned
+sampling)](https://github.com/microsoft/reactor) — this page links to that
+for the design rationale and focuses on what the runtime emits today.
 
 ## The emission pipeline
 
@@ -43,6 +43,7 @@ requires an ETW-based tool.
 | Provider | Type | Where it's consumed |
 |---|---|---|
 | `Microsoft-UI-Reactor` | Managed `EventSource` | EventPipe (`dotnet-trace`) + ETW (PerfView / xperf) |
+| `Microsoft-UI-Reactor-Perf` | Raw ETW, TraceLogging (render-pass and component spans) | ETW, including non-elevated private sessions (`winapp perf`) |
 | `Microsoft-Windows-XAML` | Native ETW (WinUI runtime) | ETW only — requires PerfView or xperf |
 | `System.Runtime` | Built-in BCL `EventSource` | Both pipes |
 | `Microsoft-Diagnostics-DiagnosticSource` | DiagnosticSource bridge | EventPipe (`dotnet-trace`) |
@@ -83,8 +84,9 @@ exactly the events it wants. The original seven cover the render loop:
 `Reconcile` (0x1) covers the reconciler pass
 boundaries and the child-list diff; `Render` (0x2) covers per-component
 render timing and the effect-flush boundary; `State` (0x4) covers
-[`UseState`](hooks-internals.md) writes; `Mcp` (0x8) covers
-[devtools](devtools-internals.md) tool dispatch; `Lifecycle` (0x10) covers
+[`UseState`](hooks-internals.md) writes; `Mcp` (0x8) is reserved — its
+`McpCallStart` / `McpCallStop` events (ids 7/8) are still declared but no longer
+emitted, since the in-app MCP server was removed; `Lifecycle` (0x10) covers
 mount and unmount; `Errors` (0x20) is severity-Error events;
 `EventDispatch` (0x40)
 covers the trampoline that fans WinUI routed events out to the
@@ -159,8 +161,17 @@ public void ReconcileStop(int elementsDiffed, int elementsSkipped, int uiElement
 `ReconcileStop` is the most-consumed event in the catalog — every
 [reconcile pass](reconciliation.md) emits exactly one of these, and
 the four counters (elements diffed, elements skipped, UI elements
-created, UI elements modified) are the per-pass cost summary that
-the `perf` CLI verbs read. Pairing `ReconcileStart` (event id 1) with
+created, UI elements modified) are the per-pass cost summary. A
+`dotnet-trace` or PerfView capture of `Microsoft-UI-Reactor` reads
+them off the payload, and so does an in-process
+`ReactorTrace.Subscribe` callback. The same reconciler counters also
+surface without a trace as `LastDiffed`, `LastSkipped`, `LastCreated`
+and `LastModified` on `ReactorHost.Stats` and `ReactorHostControl.Stats`
+(`RenderStats`), sampled about once a second from the latest pass. The raw
+`Microsoft-UI-Reactor-Perf` provider that `winapp perf` records does
+not carry them; its reconcile span counts child edits instead (see
+[Recording without elevation](#recording-without-elevation)).
+Pairing `ReconcileStart` (event id 1) with
 `ReconcileStop` (event id 2) over `Task = Tasks.Reconcile` with
 `Start` / `Stop` opcodes is what makes the pair show up as a
 duration band in PerfView's timeline view instead of as two
@@ -190,6 +201,39 @@ instead — those are the only consumers that see the native
 [ReactorEventSource.cs file header](https://github.com/microsoft/reactor)
 carries the exact xperf invocation; the GUIDs are stable across
 shipped versions.
+
+## Recording without elevation
+
+As of .NET 10, a managed `EventSource` is never turned on by a **private** ETW
+session — the kind a non-elevated tool attaches to a running app with
+(`winapp perf` does this by default). .NET enables an EventSource only
+for sessions it finds by enumerating the system's trace sessions, and
+private loggers are not in that list, so `Microsoft-UI-Reactor` stays
+silent there. For that case Reactor also writes its render timing
+through a second, raw ETW provider, `Microsoft-UI-Reactor-Perf`
+(GUID `0902a96c-4e92-5b91-4d2b-5a8058055c78`): a `RenderPass` span per
+host render pass, a `ComponentRender` span per component render
+(mount, update, and rows a virtualized list realizes during layout),
+`Reconcile`, `Effects` and `ChildReconcile` spans, and `StateChange`
+naming the component whose setter ran. At the default level each pass
+also names the component whose request scheduled it, each component
+span carries the C# line that created the component (when source
+mapping is on), and each reconcile counts its child edits. Each
+component span also says whether the render was worth it: whether a
+memo gate let it through (`memoMiss`), how many controls it changed
+(`changes`, `0` for a render that changed nothing on screen), and how
+many state writes its render and effects made (`ownStateSets`, spec 023's
+setState fan-out check). A memo component its parent re-rendered but
+whose props held writes a `ComponentSkip` instead, so a tool can show a
+memo hit rate per component. A component handed the same element again
+never reaches its memo gate and writes nothing. Function and
+memo components are named by their render function, as DevTools names
+them. Its events are TraceLogging, so
+WPA and any TDH-based decoder read them without a manifest, and they
+nest with `Microsoft-Windows-XAML` on the UI thread's timeline. The
+same no-consumer rule applies: each emit site is one enabled check.
+The event ids, fields and nesting rules are in
+[the perf trace events reference](https://github.com/microsoft/microsoft-ui-reactor/blob/main/docs/reference/perf-trace-events.md).
 
 ## Spec 031 — the companion spec
 
@@ -284,8 +328,8 @@ in the band's event payload.
 
 ## Next Steps
 
-- **[Diagnostics](diagnostics.md)** — How to capture, filter, and read the error / HR / subsystem events Reactor emits in Release builds, plus `ReactorTrace.Subscribe` and `reactor.logs source=event`.
-- **[DevTools Internals](devtools-internals.md)** — Where the overlays consume these events.
+- **[Diagnostics](diagnostics.md)** — How to capture, filter, and read the error / HR / subsystem events Reactor emits in Release builds, plus `ReactorTrace.Subscribe`.
+- **[DevTools Internals](devtools-internals.md)** — The in-app preview host and the reconcile-highlight overlay.
 - **[Reconciliation](reconciliation.md)** — What the reconcile-stop counters describe.
 - **[Hooks Internals](hooks-internals.md)** — Why `StateChange` fires from inside the slot table.
 - **[Animation Pipeline](animation-pipeline.md)** — Companion under-the-hood page on animation.

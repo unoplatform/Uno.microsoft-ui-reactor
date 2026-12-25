@@ -13,7 +13,7 @@ namespace Microsoft.UI.Reactor.AppTests.Host.SelfTest.Fixtures;
 /// <summary>
 /// Issue #1386 — a virtualized host builds rows from WinUI layout callbacks, which can
 /// run re-entrantly in the middle of an unrelated Reactor update (any synchronous
-/// <c>UpdateLayout()</c>: an app effect, a control's own property setter). Row building
+/// <c>UpdateLayout()</c>: an app's .Set callback, a control's own property setter). Row building
 /// must not join that update's bookkeeping: its ErrorBoundary rollback lists, its
 /// boundary depth (error routing), its window host. And a host's provider snapshot must
 /// go stale on a provider change even when the host is only reached in a later pass.
@@ -24,6 +24,7 @@ internal static class RealizationIsolationFixtures
 
     // ── Re-entrant realization during a failing ErrorBoundary mount ──────────
 
+    private static int s_rowRenders;
     private static int s_rowEffects;
     private static int s_rowCleanups;
     private static Action? s_forceLayout;
@@ -34,6 +35,7 @@ internal static class RealizationIsolationFixtures
     {
         public override Element Render()
         {
+            s_rowRenders++;
             UseEffect(() =>
             {
                 s_rowEffects++;
@@ -55,8 +57,8 @@ internal static class RealizationIsolationFixtures
     {
         public override Element Render()
         {
-            UseEffect(() => s_forceLayout?.Invoke());
-            return TextBlock("forcer");
+            // A setter, not an effect: effects wait for the whole pass (#1918).
+            return TextBlock("forcer").Set(_ => s_forceLayout?.Invoke());
         }
     }
 
@@ -75,7 +77,7 @@ internal static class RealizationIsolationFixtures
     {
         public override async Task RunAsync()
         {
-            s_rowEffects = s_rowCleanups = 0;
+            s_rowRenders = s_rowEffects = s_rowCleanups = 0;
             s_forceLayout = null;
             var host = H.CreateHost();
             host.Mount(ctx =>
@@ -94,10 +96,10 @@ internal static class RealizationIsolationFixtures
             });
             await Harness.Render();
 
-            int before = s_rowEffects;
+            int before = s_rowRenders;
             int realizedDuringPass = -1;
             var force = ForceLayoutOf(H);
-            s_forceLayout = () => { force(); realizedDuringPass = s_rowEffects - before; };
+            s_forceLayout = () => { force(); realizedDuringPass = s_rowRenders - before; };
 
             H.ClickButton("IsoBoundaryGo");
             await Harness.Render();
@@ -108,7 +110,7 @@ internal static class RealizationIsolationFixtures
             H.Check("Iso_Boundary_FallbackShown", H.FindText("iso-fallback") is not null);
             // Precondition: the scenario really realized rows inside the failing pass.
             H.Check("Iso_Boundary_RowsRealizedReentrantly", realizedDuringPass > 0, detail);
-            H.Check("Iso_Boundary_LiveRowsNotTornDown", s_rowCleanups == 0 && visible > 0, detail);
+            H.Check("Iso_Boundary_LiveRowsNotTornDown", s_rowCleanups == 0 && visible > 0 && s_rowEffects == s_rowRenders, detail);
         }
     }
 
@@ -307,6 +309,34 @@ internal static class RealizationIsolationFixtures
                 // The live stack is now empty (the removal happened): the nested host's
                 // snapshot still holds the removed provider, so it must decline the skip.
                 H.Check("Iso_StaleReplay_NestedHostDeclinesSkip", reconciler.ShouldDeclineSkip(nestedSv));
+
+                // Issue #1920: the nested list's rows were built from the outdated snapshot, so a
+                // refresh deferred after the traversal must still register them as pending, or a
+                // reference-stable ancestor could skip them from then on.
+                if ((nestedSv.Content as ItemsRepeater) is { ItemTemplate: ElementFactory<int> nestedFactory } nestedRepeater
+                    && nested?.ContextCapture is { } nestedCapture)
+                {
+                    reconciler.ExitProviderChange();
+                    try
+                    {
+                        nestedFactory.ShouldSkipRefresh = static () => true;
+                        nestedFactory.RefreshRealizedItems(nestedRepeater);
+                        H.Check("Iso_StaleReplay_DeferredNestedRefreshPending", nestedCapture.PendingRowRefreshOwner is not null);
+
+                        // Recycling the outer row parks the nested list where no refresh reaches it,
+                        // so its pending entry is set aside until the row is reused.
+                        ((IElementFactory)outer).RecycleElement(new ElementFactoryRecycleArgs { Element = row });
+                        H.Check("Iso_StaleReplay_RecycledRowSuspendsPending",
+                            nestedCapture.PendingRowRefreshOwner is null && !reconciler.MayHaveChangedContext);
+                        var reused = ((IElementFactory)outer).GetElement(new ElementFactoryGetArgs { Data = 0 });
+                        H.Check("Iso_StaleReplay_ReusedRowResumesPending",
+                            ReferenceEquals(reused, row) && nestedCapture.PendingRowRefreshOwner is not null,
+                            $"sameRow={ReferenceEquals(reused, row)}");
+                    }
+                    finally { reconciler.EnterProviderChange(); }
+                }
+                else
+                    H.Check("Iso_StaleReplay_DeferredNestedRefreshPending", false, "nested factory or capture missing");
             }
             finally
             {
@@ -362,8 +392,7 @@ internal static class RealizationIsolationFixtures
     {
         public override Element Render()
         {
-            UseEffect(() => s_forceLayout?.Invoke(), Props.Index);
-            return TextBlock("forcer-dep");
+            return TextBlock($"forcer-dep {Props.Index}").Set(_ => s_forceLayout?.Invoke());
         }
     }
 
@@ -441,7 +470,7 @@ internal static class RealizationIsolationFixtures
     // ── Stable list below an ancestor theme change, realized in the same pass ─
 
     // The list element is reference-stable (child-level skip) and its items do not
-    // change; a later sibling's effect scrolls it and forces layout during the same
+    // change; a later sibling's setter scrolls it and forces layout during the same
     // update that flips the ancestor's RequestedTheme. Newly realized rows must resolve
     // against the new theme, not the host's still-old ActualTheme.
     internal sealed class StableListRealizedDuringThemeChangingPass_UsesPendingTheme(Harness h) : SelfTestFixtureBase(h)
@@ -481,26 +510,42 @@ internal static class RealizationIsolationFixtures
                 });
                 await Harness.Render();
 
-                int realizedInPass = 0;
+                var inPassRows = new List<TextBlock>();
                 s_forceLayout = () =>
                 {
                     var sv = H.FindControl<ScrollViewer>(s => s.Content is ItemsRepeater)!;
                     sv.ChangeView(null, 150 * 30, null, disableAnimation: true);
                     sv.UpdateLayout();
                     (sv.XamlRoot?.Content as UIElement)?.UpdateLayout();
-                    realizedInPass = H.FindAllControls<TextBlock>(t => t.Text?.StartsWith("sp1", StringComparison.Ordinal) == true
-                        && int.TryParse(t.Text.AsSpan(2), out var n) && n >= 100).Count;
+                    List<TextBlock> TargetRows() => H.FindAllControls<TextBlock>(t => t.Text?.StartsWith("sp1", StringComparison.Ordinal) == true
+                        && int.TryParse(t.Text.AsSpan(2), out var n) && n >= 100);
+                    inPassRows = TargetRows();
+                    var path = "scroll";
+                    // ChangeView is asynchronous: the viewer sometimes applies the offset after
+                    // this layout, and then no target row is realized in the pass (~5% of AOT
+                    // runs on CI). Realize one directly instead; it goes through the same
+                    // element factory, so it resolves its theme the same way.
+                    if (inPassRows.Count == 0 && sv.Content is ItemsRepeater repeater)
+                    {
+                        repeater.GetOrCreateElement(150);
+                        inPassRows = TargetRows();
+                        path = "direct";
+                    }
+                    Console.WriteLine($"# Iso_StablePass realized {inPassRows.Count} row(s) in the pass via {path}");
                 };
 
                 H.ClickButton("IsoStablePassGo");
                 await Harness.Render();
                 s_forceLayout = null;
 
+                // The rows realized in the pass are asserted by instance: the repeater may have
+                // recycled them by now, and rows realized after the pass prove nothing here.
                 var rows = H.FindAllControls<TextBlock>(t => t.Text?.StartsWith("sp1", StringComparison.Ordinal) == true
                         && int.TryParse(t.Text.AsSpan(2), out var n) && n >= 100)
+                    .Union(inPassRows)
                     .ToList();
                 int right = rows.Count(t => t.Resources.TryGetValue(TargetKey, out var b) && ReferenceEquals(b, BrushFor(second)));
-                H.Check("Iso_StablePass_RowsRealizedInPass", realizedInPass > 0, $"inPass={realizedInPass}");
+                H.Check("Iso_StablePass_RowsRealizedInPass", inPassRows.Count > 0, $"inPass={inPassRows.Count}");
                 H.Check("Iso_StablePass_RowsUseNewTheme", rows.Count > 0 && right == rows.Count, $"right={right}/{rows.Count}");
             }
             finally

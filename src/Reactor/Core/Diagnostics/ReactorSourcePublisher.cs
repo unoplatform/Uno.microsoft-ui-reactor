@@ -139,7 +139,6 @@ internal static class ReactorSourcePublisher
 
     private static void Describe(Element element, out SourceLocation? site, out object? key, out Element effective)
     {
-        while (element is ModifiedElement modified) element = modified.Inner;
         var unwrapped = global::Microsoft.UI.Reactor.Diagnostics.ReactorSourceMap.UnwrapDecorators(element);
         effective = unwrapped ?? element;
         // Exactly what GetSource reports: the target's call site, never the decorator's.
@@ -184,6 +183,20 @@ internal static class ReactorSourcePublisher
             control.SetValue(ReactorDiagnostics.SourceProperty, value);
         return value;
     }
+
+    /// <summary>
+    /// A process-lifetime instance of a rewritten <paramref name="value"/>. The walk that rewrites
+    /// values also reaches controls outside the live tree. CsWinRT boxes a string written to a
+    /// DependencyProperty as a managed CCW, and XAML's reference tracking keeps that CCW's
+    /// string alive only while it can reach the control: a closed CommandBarFlyout's commands
+    /// stop being reachable after a root swap, so a string nothing else references is collected
+    /// while the command still points at it, and every later read of the property throws.
+    /// Values <see cref="PublishItem"/> writes are already held by <c>Cache.Parts</c>.
+    /// Keyed values are returned as is: keys come from data, so caching them would be unbounded,
+    /// and item records (the controls this protects) carry none.
+    /// </summary>
+    internal static string Retained(string value)
+        => value.Contains("|key=", StringComparison.Ordinal) ? value : Cache.Retained.GetOrAdd(value, value);
 
     /// <summary>
     /// Adds the host-root fields (<c>root=</c>, and <c>hooks=</c> when the value has none) to a
@@ -346,8 +359,6 @@ internal static class ReactorSourcePublisher
         string? root = null,
         string? rootHooks = null)
     {
-        while (element is ModifiedElement modified) element = modified.Inner;
-
         // A target-wrapping decorator realizes its target's control; describe that. The call
         // site is the target's only (none when the target is unstamped, or the decorator chain
         // is cyclic), as ReactorSourceMap.GetSource reports: the decorator's own call site is
@@ -405,6 +416,10 @@ internal static class ReactorSourcePublisher
 
         /// <summary><c>at=</c> texts published by more than one call site.</summary>
         internal static readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, byte> Ambiguous =
+            new(StringComparer.Ordinal);
+
+        /// <summary>Unkeyed rewritten values (see <see cref="Retained"/>); bounded like <see cref="Parts"/>.</summary>
+        internal static readonly global::System.Collections.Concurrent.ConcurrentDictionary<string, string> Retained =
             new(StringComparer.Ordinal);
     }
 

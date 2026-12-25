@@ -46,6 +46,14 @@ internal static class TemplatedListOrphanContainerFixtures
     // Rows also render a RegisteredProbe (its host registers the type) when set.
     private static bool s_withRegisteredProbe;
     private static ParkedCleanup s_parkedCleanup;
+    // Sweeps run when s_parkedCleanup was armed. WinUI sometimes recycles the moved row's container
+    // instead of parking it, during the list edit and with the container already offscreen. That is
+    // the ordinary unmount path, so the armed cleanup waits for a sweep.
+    private static int s_armedAtSweep;
+
+    private static bool InParkedContainer(DependencyObject? control) =>
+        Reconciler.ParkedContainerSweepCount != s_armedAtSweep && ContainerOf(control) is { ActualOffset.X: <= -10000 };
+
     private static Window? s_nestedWindow;
     private static ReactorHost? s_nestedHost;
     private const string ParkedCleanupMessage = "orphan-row parked cleanup boom";
@@ -62,7 +70,7 @@ internal static class TemplatedListOrphanContainerFixtures
             // Before the effect below, so a throw that stopped the cleanups would skip its own.
             UseEffect(() => () =>
             {
-                if (s_parkedCleanup is not (ParkedCleanup.Throw or ParkedCleanup.NestedDeclined) || ContainerOf(root.Current) is not { ActualOffset.X: <= -10000 })
+                if (s_parkedCleanup is not (ParkedCleanup.Throw or ParkedCleanup.NestedDeclined) || !InParkedContainer(root.Current))
                     return;
                 var mode = s_parkedCleanup;
                 s_parkedCleanup = ParkedCleanup.None;
@@ -128,13 +136,17 @@ internal static class TemplatedListOrphanContainerFixtures
     // control sits in a parked container: teardown outside the component cleanups.
     private sealed record TeardownProbe : Element;
 
+    private static readonly HashSet<object> s_tornDownProbes = new(ReferenceEqualityComparer.Instance);
+    private static int s_probesTornDownAgain;
+
     private sealed class TeardownProbeHandler() : DescriptorHandler<TeardownProbe, TextBlock>(ProbeDescriptor)
     {
         private static readonly ControlDescriptor<TeardownProbe, TextBlock> ProbeDescriptor =
             new ControlDescriptor<TeardownProbe, TextBlock>()
                 .WithUnmount(static (in UnmountContext _, TextBlock probe) =>
                 {
-                    if (s_parkedCleanup != ParkedCleanup.DescriptorThrows || ContainerOf(probe) is not { ActualOffset.X: <= -10000 })
+                    if (!s_tornDownProbes.Add(probe)) s_probesTornDownAgain++;
+                    if (s_parkedCleanup != ParkedCleanup.DescriptorThrows || !InParkedContainer(probe))
                         return;
                     s_parkedCleanup = ParkedCleanup.None;
                     throw new InvalidOperationException(ParkedCleanupMessage);
@@ -152,7 +164,7 @@ internal static class TemplatedListOrphanContainerFixtures
             static (_, _, _, control, _) => control,
             static (r, probe) =>
             {
-                if (s_parkedCleanup == ParkedCleanup.RegisteredThrows && ContainerOf(probe) is { ActualOffset.X: <= -10000 })
+                if (s_parkedCleanup == ParkedCleanup.RegisteredThrows && InParkedContainer(probe))
                 {
                     s_parkedCleanup = ParkedCleanup.None;
                     throw new InvalidOperationException(ParkedCleanupMessage);
@@ -188,7 +200,7 @@ internal static class TemplatedListOrphanContainerFixtures
 
         public V1UnmountDisposition Unmount(UnmountContext ctx, DecoratorProbe? element, UIElement control)
         {
-            if (s_parkedCleanup == ParkedCleanup.DecoratorThrows && ContainerOf(control) is { ActualOffset.X: <= -10000 })
+            if (s_parkedCleanup == ParkedCleanup.DecoratorThrows && InParkedContainer(control))
             {
                 s_parkedCleanup = ParkedCleanup.None;
                 throw new InvalidOperationException(ParkedCleanupMessage);
@@ -512,6 +524,8 @@ internal static class TemplatedListOrphanContainerFixtures
         s_parkedCleanup = ParkedCleanup.None;
         s_withRegisteredProbe = false;
         s_probeChildren.Clear();
+        s_tornDownProbes.Clear();
+        s_probesTornDownAgain = 0;
     }
 
     private static ListViewItem? ContainerOf(DependencyObject? node)
@@ -705,6 +719,7 @@ internal static class TemplatedListOrphanContainerFixtures
                 if (collapseWithLastSwap && i == swaps.Length - 1) s_setVisible!(false);
                 if (reinsertWithLastSwap && i == swaps.Length - 1) s_setReordered!(true);
                 if (inUnselectedTab && i == swaps.Length - 1) s_selectTab!(0);
+                if (i == swaps.Length - 1) s_armedAtSweep = Reconciler.ParkedContainerSweepCount;
                 if (throwingParkedCleanup && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.Throw;
                 if (nestedDeclinedParkedCleanup && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.NestedDeclined;
                 if (throwingDescriptorTeardown && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.DescriptorThrows;
@@ -819,6 +834,12 @@ internal static class TemplatedListOrphanContainerFixtures
             H.Check($"{name}_MovedRowResponds", shown?.Text.EndsWith(" local 1", StringComparison.Ordinal) == true,
                 shown?.Text ?? "(moved row not shown)");
 
+            // Removing the list unmounts the rows it still holds, and not the parked ones a second time.
+            host.Mount(static _ => TextBlock("orphan-gone"));
+            await Harness.Render();
+            H.Check($"{name}_RowsUnmountWithTheList", s_live.Count == 0 && s_probesTornDownAgain == 0,
+                $"live={s_live.Count} tornDownAgain={s_probesTornDownAgain}");
+
             host.Dispose();
             Reset();
         }
@@ -863,6 +884,7 @@ internal static class TemplatedListOrphanContainerFixtures
             s_setPresent!(false);
             await Harness.Render(300);
             H.Check("UnmountCollapsed_ListUnmounted", FindList(H) is null);
+            H.Check("UnmountCollapsed_RowsUnmounted", s_live.Count == 0, $"live={s_live.Count}");
             H.Check("UnmountCollapsed_SweepDropped", list is { ShownWatch: null, PostLayoutSweep: null, LoadedWatch: null });
             host.Dispose();
             Reset();

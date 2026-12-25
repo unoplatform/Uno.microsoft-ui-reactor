@@ -4,7 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.UI.Reactor.SearchIndex;
 using Xunit;
 
@@ -15,8 +14,7 @@ namespace Microsoft.UI.Reactor.Tests.Tooling;
 /// external winui-search CLI fetches. Drives SearchIndexGenerator.Generate(...) in-process
 /// against the gallery source + editorial sidecar and asserts byte-equality with the
 /// committed file, so adding/removing/renaming a control or changing its first sample
-/// snippet fails CI until the index is regenerated. The UPDATE_SEARCH_INDEX=1 arm rewrites
-/// the committed file (same ergonomics as ApiIndexGeneratorTests' UPDATE_API_INDEX).
+/// snippet fails CI until the index is regenerated with tools/Reactor.SearchIndex.
 ///
 /// The structural/differential facts are written so each one fails if the code it targets
 /// is deleted or no-op'd (extraction, editorial merge, sort, or the header contract).
@@ -56,12 +54,6 @@ public sealed class SearchIndexGeneratorTests
         var generated = Generate().Json;
         var generatedBytes = Encoding.UTF8.GetBytes(generated); // UTF-8, no BOM (GetBytes emits no preamble)
 
-        if (Environment.GetEnvironmentVariable("UPDATE_SEARCH_INDEX") == "1")
-        {
-            File.WriteAllBytes(CommittedPath(), generatedBytes);
-            return;
-        }
-
         // Byte comparison (not File.ReadAllText, which would silently strip a stray BOM) — the
         // committed file is fetched raw by the winui-search CLI, so a BOM is a real diff.
         var committedBytes = File.ReadAllBytes(CommittedPath());
@@ -76,8 +68,7 @@ public sealed class SearchIndexGeneratorTests
             throw new Xunit.Sdk.XunitException(
                 "samples/ReactorGallery/reactor-search-index.json is stale (content or BOM/encoding). Regenerate by running:\n" +
                 "  dotnet run --project tools/Reactor.SearchIndex\n" +
-                "  (or: $env:UPDATE_SEARCH_INDEX=1; dotnet test tests/Reactor.Tests " +
-                "--filter \"FullyQualifiedName~Tooling.SearchIndexGeneratorTests.Index_IsUpToDate\")\n" +
+                "Verify without writing:\n  dotnet run --project tools/Reactor.SearchIndex -- --check\n" +
                 detail);
         }
     }
@@ -215,17 +206,24 @@ public sealed class SearchIndexGeneratorTests
         Assert.True(ids.Count >= 90, $"expected >=90 controls, got {ids.Count}");
     }
 
-    // ── REAL CODE ONLY: no placeholder/abbreviation tokens survive (invariant #2) ─
+    [Theory]
+    [InlineData("pointer-input", "Pan — drag with the phase lifecycle", ".OnPan(")]
+    [InlineData("transitions", "OpacityTransition", ".OpacityTransition(")]
+    public void GallerySamples_WithCommentEllipses_AreIndexed(string id, string header, string api)
+    {
+        var entry = Find(Parse(Generate().Json), id);
+        var sample = Assert.Single(entry.Samples, s => s.Header == header);
+
+        Assert.Contains(api, sample.Code);
+    }
 
     [Fact]
-    public void Samples_ContainNoPlaceholderTokens()
+    public void Samples_ContainNoUnexpandedTemplateMarkers()
     {
-        var placeholder = new Regex(@",\s*\.\.\.|\.\.\.\s*\)|\(\s*\.\.\.|^\s*\.\.\.\s*$|\.\.\./|<your", RegexOptions.Multiline);
         foreach (var c in Parse(Generate().Json).Controls)
         {
             foreach (var code in c.Samples.Select(s => s.Code))
             {
-                Assert.False(placeholder.IsMatch(code), $"{c.Id} sample has a placeholder token:\n{code}");
                 Assert.DoesNotContain("{{", code);
             }
         }

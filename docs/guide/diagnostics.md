@@ -1,25 +1,33 @@
 
-When Microsoft.UI.Reactor (Reactor) swallows an exception, returns past an HRESULT, or
-otherwise chooses to continue rather than throw, the framework has
-historically dropped a `Debug.WriteLine` and moved on. That worked for
-the contributor — the message landed in Visual Studio's Output window
-during a Debug build — but it disappeared in Release, which is the
-configuration every shipped app runs. Spec 044 fixed that: error and
-HRESULT diagnostics now route through the `Microsoft-UI-Reactor`
-`EventSource` (release-visible, keyword-gated, zero-allocation when
-no consumer is listening), and the existing in-process devtools tool
-(`reactor.logs`) was extended so an MCP agent can read framework
-events in the same call that returns stdout / stderr / debug output.
-
 # Diagnostics
 
-This page is about reading Reactor's diagnostics from a real app —
-not about adding new events. The emission pipeline (keywords,
-IsEnabled gate, event-id allocation, EventPipe vs ETW transport split)
-lives in [perf-instrumentation.md](perf-instrumentation.md); start
-there if you are extending the provider.
+This page shows how to read Reactor's diagnostics from a running app,
+including a Release build.
 
-![Reactor diagnostics flow — a framework catch site delegates to DiagnosticLog, which emits to ReactorEventSource for the Release path and mirrors to Debug.WriteLine in Debug builds; four consumers read the event surface: env-var / dotnet-trace capture, Visual Studio Profiler, the in-process ReactorTrace.Subscribe helper, and the reactor.logs MCP tool](images/diagnostics/flow.svg)
+It is the debug-and-measure step of the
+[Developer tools](dev-tooling.md) loop. It is not about adding new events.
+
+Sometimes Microsoft.UI.Reactor (Reactor) catches an exception or a failed
+HRESULT and keeps going instead of throwing. In the past, the framework only
+wrote a `Debug.WriteLine` message in that case. You saw it in the Visual Studio
+Output window during a Debug build, but it was gone in Release, which is the
+build every shipped app runs.
+
+Spec 044 changed this. Error and HRESULT diagnostics now go through the
+`Microsoft-UI-Reactor` `EventSource`. These events:
+
+- are visible in Release builds;
+- are grouped by keyword, so you turn on only the groups you need;
+- allocate nothing when no listener is attached.
+
+The WinUI DevTools show the warnings and errors among these events with
+`winapp devtools logs`. See [Logs from the WinUI DevTools](#logs-from-the-winui-devtools).
+
+To add or change events, read [perf-instrumentation.md](perf-instrumentation.md)
+first. It covers keywords, the `IsEnabled` gate, event IDs, and the split
+between EventPipe and ETW.
+
+![Reactor diagnostics flow — a framework catch site delegates to DiagnosticLog, which emits to ReactorEventSource for the Release path and mirrors to Debug.WriteLine in Debug builds; four consumers read the event surface: env-var / dotnet-trace capture, Visual Studio Profiler, the in-process ReactorTrace.Subscribe helper, and ETW tools such as PerfView and xperf](images/diagnostics/flow.svg)
 
 ## The rule
 
@@ -121,21 +129,30 @@ answer *why did this render?*:
 |---|---|
 | `componentName` | Component type name — `Counter`, or `ItemList<Int32>` for a generic component (`FuncElement` / `MemoElement` for function and memo components); the same name `RenderError` reports |
 | `componentId` | Process-unique id of the mounted instance; stable across its re-renders |
-| `reason` | `mount`, `state`, `props`, `context`, `parent`, `hotReload` or `forced` |
-| `elapsedMicroseconds` | Time in `Render()` (plus the synchronous effect flush for non-root components) |
+| `reason` | `mount`, `state`, `escalated`, `props`, `context`, `parent`, `hotReload` or `forced` |
+| `elapsedMicroseconds` | Time in `Render()`. `UseEffect` callbacks run after the commit and aren't included |
 
-`state` means an update was requested from inside the component's subtree —
-its own hook, or a descendant's: Reactor re-renders every component on the path
-from the root to the one whose state changed, so ancestors report `state` too.
-A host's root component reports `state` for every non-forced re-render, including
-the ones the host requests itself (theme, high-contrast or animation-setting
-changes).
+`state` means the component asked for the update itself: its own hook changed
+state, or a control or resource it renders asked for a re-render. The components
+above it, including the host's root, skip their `Render()` and report nothing,
+unless Reactor has to render them (`escalated`). A host's root component also
+reports `state` for a request the host makes itself (theme, high-contrast or
+animation-setting changes).
+`escalated` means Reactor rendered the component, or the host's root, for a
+change below it and not for its own state: to reach a component in flyout or
+popup content, which the pass can't reach from the root, or one a pass missed, or
+to retry a render that shows an error fallback and would otherwise be skipped. If
+its own state changed too, it reports `state`. When Reactor renders a component to
+reach one below it, it doesn't check that component's props or context, so those
+may have changed as well. A component that shows an error fallback is checked
+first, and reports `props` or `context` when one of those changed.
 `parent` means the parent re-rendered and nothing could skip this component (a
 function component, or a propless `Component` whose `ShouldUpdate()` is true). A
 function component whose consumed context changed reports `context` instead.
 `hotReload` covers every re-render of a hot-reload pass, whatever else changed,
 including the retry after a hook-order change. A component first created during
-the pass reports `mount`.
+the pass reports `mount`. Later versions may add reasons, so treat one you don't
+know as "other".
 
 In process, `ReactorTrace.GetComponentControl(componentId)` resolves an id to the
 control whose bounds are that component's, and `ReactorTrace.TryGetComponentId(control, out id)` goes the other way,
@@ -174,7 +191,7 @@ Values escape `%` as `%25` and `|` as `%7C`. Readers ignore fields they do not k
 
 **Gating.** Publishing needs both of these:
 
-- the `Reactor.DevtoolsSupport` build switch: on by default in Debug through `$(ReactorDiagnostics)`, and `-p:ReactorDiagnostics=true` for a Release / Native AOT build. An explicit `ReactorDiagnostics` value wins over the default and over a `Reactor.DevtoolsSupport` item the project declares itself;
+- the `Reactor.DevtoolsSupport` build switch: on by default in Debug through `$(ReactorDiagnostics)`, and `-p:ReactorDiagnostics=true` for a Release / [Native AOT](native-aot.md) build. An explicit `ReactorDiagnostics` value wins over the default and over a `Reactor.DevtoolsSupport` item the project declares itself;
 - `REACTOR_DIAGNOSTICS=1` in the environment at launch. It also turns source mapping on from startup, so elements built before the first host (a page's field initializers, say) carry their call sites.
 
 Otherwise nothing is written, and a trimmed or AOT build without the switch does not contain the publishing code at all. Like XAML's runtime source info, paths are never absolute developer paths. See the [threat model](https://github.com/microsoft/microsoft-ui-reactor/blob/main/docs/security/threat-model.md) §7.7.
@@ -289,53 +306,20 @@ custom diagnostics page) need access to the same events the env-var
 route writes to disk. For a `.nettrace` file, use one of the three
 routes above — they cost less and emit a richer format.
 
-## `reactor.logs source=event` — MCP integration
+## Logs from the WinUI DevTools
 
-The Reactor in-process devtools (`mur devtools`) expose a `logs` MCP
-tool that drains the captured `Console.Out` / `Console.Error` /
-`Debug.WriteLine` ring buffer. Spec 044 extended the tool so the
-buffer also captures `Microsoft-UI-Reactor` ETW events, surfaced
-under a new `source=event` filter:
-
-```jsonc
-// Request
-{
-  "method": "tools/call",
-  "params": {
-    "name": "logs",
-    "arguments": { "source": "event", "tail": 20, "level": "Warning" }
-  }
-}
-
-// Response — each entry now carries eventName / eventId
-{
-  "entries": [
-    {
-      "seq": 142,
-      "ts": "2026-05-19T17:42:11.330Z",
-      "source": "event",
-      "level": "Warning",
-      "text": "SwallowedError category=Hosting operation=ReactorWindow.Close exceptionType=COMException",
-      "eventName": "SwallowedError",
-      "eventId": 16
-    }
-  ],
-  "nextSeq": 143,
-  "dropped": 0
-}
-```
-
-Existing clients that don't pass `source=event` see zero behavior
-change — the `stdout` / `stderr` / `debug` filters still return their
-dedicated streams. The `eventName` and `eventId` fields are present
-on every entry but are `null` for non-event sources, so a client
-written before spec 044 ignores them safely.
-
-HR-style payload fields render in the same `0x{X8}` shape the
-pre-migration `Debug.WriteLine` sites used (`HResultFailed
-category=Shell operation=JumpList.Begin hr=0x80004002`), so log
-greps that matched the old shape continue to hit.
-
+The in-app `reactor.logs` MCP tool has been removed with the rest of the MCP
+server in the deprecated `Microsoft.UI.Reactor.Devtools` package. Launch the app
+with the WinUI DevTools (`winapp run . --devtools on`) and use
+`winapp devtools logs [--follow]` for the Reactor warnings and errors the app has
+raised since launch: render and swallowed errors, framework warnings, failed
+HRESULTs, keyed-list warnings, hot reload and window events. It doesn't show the
+app's own output, which the removed tool also captured. For `Debug.WriteLine` and
+`Trace` output, launch with `winapp run . --devtools on --debug-output` (it
+captures `OutputDebugString`; it can't be combined with `--watch`, `--detach` or
+`--json`). To route `Microsoft-UI-Reactor` events into your own logger, subscribe
+in process with `ReactorTrace.Subscribe` (above); for a file to hand to someone
+else, use the environment-variable or `dotnet-trace` route.
 ## Patterns
 
 ### Reading a swallow that happened in production
@@ -531,11 +515,10 @@ not at the `ReactorTrace.Subscribe` boundary.
 
 ## Tips
 
-**`reactor.logs source=event` is the fastest read.** Inside a
-devtools session, calling the MCP tool returns the last N events
-instantly without spinning up a `dotnet-trace` capture. Use the
-env-var route when you need to hand a file to someone else; use the
-MCP tool when you're sitting in front of the running app.
+**`ReactorTrace.Subscribe` is the fastest read.** In front of the running
+app, an in-process subscription shows events as they happen without
+spinning up a `dotnet-trace` capture. Use the env-var route when you need
+to hand a file to someone else.
 
 **The keyword mask is the audience pre-filter.** Subscribing on
 `Keywords.Errors` alone is dramatically cheaper than `(-1)` because
@@ -544,15 +527,10 @@ check immediately. A long-lived broad subscription raises the cost
 of every hot-path call site on the framework for as long as it
 lives.
 
-**HR fields are `0x{X8}`-rendered in `reactor.logs` text.** The MCP
-tool's text rendering recognizes payload field names `hr`,
-`hresult`, and `hwnd` and formats them as 8-digit uppercase hex.
-This matches the pre-migration `Debug.WriteLine` shape so existing
-log greps keep working.
-
 ## Next Steps
 
+- **[Developer tools](dev-tooling.md)** — Overview of the Tools section: hot reload, devtools, `mur`, analyzers, and AI agents.
 - **[Perf Instrumentation](perf-instrumentation.md)** — The emission pipeline, keyword design, and the IsEnabled gate. Read first if you're adding events.
-- **[DevTools Internals](devtools-internals.md)** — The MCP server and `logs` tool plumbing the diagnostic events flow through.
+- **[Devtools](devtools.md)** — The WinUI DevTools, including `winapp devtools logs`.
 - **[Persistence](persistence.md)** — Where `PersistenceRead` / `PersistenceWrite` / `PersistenceRejected` fire from.
 - **[Navigation](navigation.md)** — The route lifecycle that emits the Navigation-keyword events.

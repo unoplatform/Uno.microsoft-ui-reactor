@@ -113,6 +113,8 @@ internal sealed partial class Md4cParser
         public char Ch;
         public bool IsLoose;
         public bool IsTask;
+        public bool IsAdmonition;
+        public MarkdownAdmonitionType AdmonitionType;
         public int Start;
         public int MarkIndent;
         public int ContentIndent;
@@ -603,7 +605,7 @@ internal sealed partial class Md4cParser
     /// Copy text[beg..end] into buffer, replacing line breaks between lines with replacement char.
     /// Returns the output length.
     /// </summary>
-    private int MergeLines(int beg, int end, Line[] lines, int nLines, int lineOffset, char replacement, char[] outBuf)
+    private int MergeLines(int beg, int end, Line[] lines, int nLines, int lineOffset, char replacement, Span<char> outBuf)
     {
         int ptr = 0;
         int lineIndex = 0;
@@ -630,9 +632,10 @@ internal sealed partial class Md4cParser
 
     private string MergeLinesAlloc(int beg, int end, Line[] lines, int nLines, int lineOffset, char replacement)
     {
-        char[] buf = new char[end - beg];
+        int length = end - beg;
+        Span<char> buf = length <= 256 ? stackalloc char[length] : new char[length];
         int len = MergeLines(beg, end, lines, nLines, lineOffset, replacement, buf);
-        return new string(buf, 0, len);
+        return new string(buf[..len]);
     }
 
     private int SkipUnicodeWhitespace(string label, int off, int labelSize)

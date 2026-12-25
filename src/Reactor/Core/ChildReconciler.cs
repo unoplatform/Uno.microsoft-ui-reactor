@@ -24,10 +24,12 @@ namespace Microsoft.UI.Reactor.Core;
 internal static class ChildReconciler
 {
     /// <summary>
-    /// Reconciles old and new child element arrays against a Panel's Children collection.
+    /// Reconciles old and new child element arrays against a Panel's Children collection. Returns
+    /// the indices of the children it visited when it could leave all the others alone
+    /// (<see cref="ReconcileDirtyOnly"/>), otherwise null.
     /// </summary>
     // <snippet:child-diff>
-    internal static void Reconcile(
+    internal static int[]? Reconcile(
         Element[] oldChildren,
         Element[] newChildren,
         IChildCollection children,
@@ -37,7 +39,28 @@ internal static class ChildReconciler
     {
         // Filter out nulls and EmptyElements, keeping each kept child's slot (ChildSlots)
         var oldFiltered = Filter(oldChildren, out var oldSlots);
-        var newFiltered = Filter(newChildren, out var newSlots);
+
+        // Children that lead to a component which updated its own state. Their elements can be
+        // unchanged — a reused instance, a memoized wrapper, a reused children array — and the
+        // skip arms below must still descend into them, or the pass never reaches the
+        // component. Resolved once here (default when nothing in the pass self-triggered).
+        var dirty = reconciler.ResolveDirtyChildIndices(parentControl, children);
+
+        // Spec 042 §6 — read the active Animations.Animate ambient once
+        // per reconcile so insert / move / unmount paths can apply the
+        // same kind without re-reading AsyncLocal for every child. Stays
+        // null in the overwhelmingly common no-ambient case.
+        var ambient = AnimationAmbient.Current;
+        AnimationKind? ambientKind = ambient is { HasEffect: true } ? ambient.Kind : null;
+
+        // Before the key scan, which reads every sibling of an unkeyed list.
+        bool sameChildren = ReferenceEquals(oldChildren, newChildren);
+        if (sameChildren
+            && ReconcileDirtyOnly(oldFiltered, children, reconciler, requestRerender, ambientKind, dirty) is { } visited)
+            return visited;
+
+        var newSlots = oldSlots;
+        var newFiltered = sameChildren ? oldFiltered : Filter(newChildren, out newSlots);
 
         bool hasKeys = HasAnyKeys(oldFiltered) || HasAnyKeys(newFiltered);
 
@@ -49,19 +72,6 @@ internal static class ChildReconciler
         if (hasKeys && newFiltered.Length > 1 && !SameKeys(oldFiltered, newFiltered))
             KeyedListDiff.ReportDuplicateSiblingKeys(newFiltered, reconciler, parentControl);
 
-        // Spec 042 §6 — read the active Animations.Animate ambient once
-        // per reconcile so insert / move / unmount paths can apply the
-        // same kind without re-reading AsyncLocal for every child. Stays
-        // null in the overwhelmingly common no-ambient case.
-        var ambient = AnimationAmbient.Current;
-        AnimationKind? ambientKind = ambient is { HasEffect: true } ? ambient.Kind : null;
-
-        // Children that lead to a component which updated its own state. Their elements can be
-        // unchanged — a reused instance, a memoized wrapper, a reused children array — and the
-        // skip arms below must still descend into them, or the pass never reaches the
-        // component. Resolved once here (default when nothing in the pass self-triggered).
-        var dirty = reconciler.ResolveDirtyChildIndices(parentControl, children);
-
         if (hasKeys)
             ReconcileKeyed(oldFiltered, newFiltered, children, reconciler, requestRerender, ambientKind, dirty);
         // The slot walk also steps past controls an earlier pass left playing an exit
@@ -72,11 +82,69 @@ internal static class ChildReconciler
             ReconcileSlotted(oldFiltered, oldSlots, newFiltered, newSlots, children, reconciler, requestRerender, ambientKind, dirty);
         else
             ReconcilePositional(oldFiltered, newFiltered, children, reconciler, requestRerender, ambientKind, parentControl, dirty);
+        return null;
     }
     // </snippet:child-diff>
 
     private static bool HoldsExitingControls(IChildCollection children, Reconciler reconciler) =>
         reconciler.HoldsExitingControlIn(children);
+
+    /// <summary>
+    /// The very same children array the container mounted: a component above skipped its render
+    /// and is walking its existing output down to pending work (issue #1921), or a parent reused
+    /// a memoized array. Every child is reference-equal to the one it mounted, so only the
+    /// children on the dirty-ancestor path have anything to do. Visits just those, instead of
+    /// walking every sibling (O(dirty) rather than O(children)), and returns their indices. Returns null, leaving the
+    /// full walk to run, whenever a sibling could still need a visit: a hot-reload or resource
+    /// refresh pass, an animation ambient, a context or theme change on the path (see
+    /// <see cref="Reconciler.MayHaveChangedContext"/>; a consumer or theme-keyed override below a
+    /// sibling may need it), a child carrying
+    /// callbacks, a flyout or gesture slots (its skip refreshes them), controls an exit
+    /// transition left in the collection, a slot without a control, or dirty children that had
+    /// to be probed one by one.
+    /// </summary>
+    private static int[]? ReconcileDirtyOnly(
+        Element[] children,
+        IChildCollection collection,
+        Reconciler reconciler,
+        Action requestRerender,
+        AnimationKind? ambientKind,
+        in DirtyChildIndices dirty)
+    {
+        if (ambientKind is not null
+            || reconciler.ForceFullRenderActive
+            || reconciler.MayHaveChangedContext
+            || dirty.ToIndices() is not { } indices
+            || collection.Count != children.Length
+            || HoldsExitingControls(collection, reconciler))
+            return null;
+
+        foreach (var index in indices)
+        {
+            if ((uint)index >= (uint)children.Length) return null;
+        }
+
+        // A skipped child can still need its live callbacks refreshed: the same element can stand
+        // for different mounted state when a caller reconciles fresh output against itself (a
+        // keyed Memo re-running its factory toward a dirty descendant). The full walk's skip arm
+        // does that refresh, so leave such a list to it.
+        foreach (var child in children)
+        {
+            if (child.HasCallbacks || Reconciler.IsFlyoutDecorator(child)
+                || GestureDispatch.HasGestureOrDragSlots(child.Modifiers))
+                return null;
+        }
+
+        foreach (var index in indices)
+        {
+            // Old and new are the same element, so this can only update in place; it never
+            // replaces the control or re-inserts one for an exit transition.
+            UpdateChildAt(children[index], children[index], index, index, collection, reconciler, requestRerender, dirty);
+        }
+        reconciler.DebugElementsSkipped += children.Length - indices.Length;
+        reconciler.DebugDirtyOnlyChildPasses++;
+        return indices;
+    }
 
     /// <summary>
     /// Unkeyed reconciliation when a conditional child (null / <see cref="EmptyElement"/> /
@@ -157,7 +225,7 @@ internal static class ChildReconciler
                 if (ctrl is not null)
                 {
                     children.Insert(live, ctrl);
-                    ApplyAmbientEnterIfActive(ctrl, newEl, ambientKind);
+                    ApplyAmbientEnterIfActive(ctrl, newEl, ambientKind, reconciler);
                     live++;
                 }
                 ni++;
@@ -287,7 +355,7 @@ internal static class ChildReconciler
             if (ctrl is not null)
             {
                 children.Insert(children.Count, ctrl);
-                ApplyAmbientEnterIfActive(ctrl, newChildren[i], ambientKind);
+                ApplyAmbientEnterIfActive(ctrl, newChildren[i], ambientKind, reconciler);
             }
         }
     }
@@ -356,23 +424,25 @@ internal static class ChildReconciler
             && !reconciler.ForceRenderThroughWrapper(newEl)
             && !dirty.Contains(dirtyIndex, i, children, reconciler, ref existingControl))
         {
-            if (!reconciler.HasActiveContextValues
-                || !reconciler.ShouldDeclineSkip(existingControl ??= children.Get(i)))
+            if (!reconciler.MayHaveChangedContext
+                || !reconciler.ShouldDeclineSkip(existingControl ??= children.Get(i), newEl))
             {
                 reconciler.DebugElementsSkipped++;
                 // Refresh Tag when the element carries callbacks. The skip short-
                 // circuits Update, so without this the event trampoline keeps
                 // dispatching through the previous render's closure — stale state
                 // (e.g., Counter's `() => setCount(count + 1)` would keep capturing
-                // the initial count). For callback-free elements we still avoid
+                // the initial count). Callback-free non-flyout elements still avoid
                 // the children.Get COM call.
                 // #721 — the gesture/drag slots are excluded from the skip predicate,
                 // so refresh their cached dispatch closures here too (same stale-closure
                 // hazard as Tag). Fetch the control once for either need.
                 if ((newEl.HasCallbacks
-                        || Reconciler.HasGestureOrDragSlots(newEl.Modifiers)
-                        || Reconciler.HasGestureOrDragSlots(oldEl.Modifiers)
-                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl))
+                        || Reconciler.IsFlyoutDecorator(newEl)
+                        || GestureDispatch.HasGestureOrDragSlots(newEl.Modifiers)
+                        || GestureDispatch.HasGestureOrDragSlots(oldEl.Modifiers)
+                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl)
+                        || Reconciler.KeyframesRebuiltOnSkip(oldEl, newEl))
                     && (existingControl ??= children.Get(i)) is FrameworkElement fe)
                 {
                     reconciler.RefreshSkippedChildState(fe, oldEl, newEl);
@@ -384,12 +454,12 @@ internal static class ChildReconciler
         if (reconciler.CanUpdate(oldEl, newEl))
         {
             existingControl ??= children.Get(i);
-            var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate);
+            var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate, childIndex: i);
             if (replacement is not null)
             {
                 // Child type changed at runtime — replace in place
                 if (!unmountedByUpdate) reconciler.UnmountChild(existingControl);
-                children.Replace(i, replacement);
+                children.ReplaceUnmounted(i, existingControl, replacement);
             }
             return false;
         }
@@ -566,7 +636,7 @@ internal static class ChildReconciler
                 if (_physical >= count) continue;
                 if (control is FrameworkElement fe)
                 {
-                    var controlKey = Reconciler.GetElementTag(fe)?.Key;
+                    var controlKey = Reconciler.GetMountedElement(fe)?.Key;
                     // An unkeyed Memo must not claim a keyed sibling, but its own
                     // realized output can carry a key that is not a sibling key.
                     if (oldChildren[logical].Key is { } key
@@ -646,9 +716,9 @@ internal static class ChildReconciler
             if (Element.CanSkipUpdate(oldEl, newEl)
                 && !reconciler.ForceRenderThroughWrapper(newEl)
                 && !DirtyContains(dirty, ref map, prefixLen, children, reconciler, ref existingControl)
-                && (!reconciler.HasActiveContextValues
+                && (!reconciler.MayHaveChangedContext
                     || map.At(prefixLen) >= childCount
-                    || !reconciler.ShouldDeclineSkip(existingControl ??= map.ControlAt(prefixLen))))
+                    || !reconciler.ShouldDeclineSkip(existingControl ??= map.ControlAt(prefixLen), newEl)))
             {
                 reconciler.DebugElementsSkipped++;
                 // Refresh the Tag when the element carries callbacks so the
@@ -656,9 +726,11 @@ internal static class ChildReconciler
                 // #721 — likewise refresh the cached gesture/drag dispatch closures
                 // (excluded from the skip predicate). Fetch the control once.
                 if ((newEl.HasCallbacks
-                        || Reconciler.HasGestureOrDragSlots(newEl.Modifiers)
-                        || Reconciler.HasGestureOrDragSlots(oldEl.Modifiers)
-                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl))
+                        || Reconciler.IsFlyoutDecorator(newEl)
+                        || GestureDispatch.HasGestureOrDragSlots(newEl.Modifiers)
+                        || GestureDispatch.HasGestureOrDragSlots(oldEl.Modifiers)
+                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl)
+                        || Reconciler.KeyframesRebuiltOnSkip(oldEl, newEl))
                     && map.At(prefixLen) < childCount
                     && (existingControl ??= map.ControlAt(prefixLen)) is FrameworkElement fe)
                 {
@@ -673,11 +745,11 @@ internal static class ChildReconciler
             if (panelIdx < childCount)
             {
                 existingControl ??= map.ControlAt(prefixLen);
-                var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate);
+                var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate, childIndex: prefixLen);
                 if (replacement is not null)
                 {
                     if (!unmountedByUpdate) reconciler.UnmountChild(existingControl);
-                    children.Replace(panelIdx, replacement);
+                    children.ReplaceUnmounted(panelIdx, existingControl, replacement);
                 }
             }
             prefixLen++;
@@ -701,17 +773,19 @@ internal static class ChildReconciler
             if (Element.CanSkipUpdate(oldEl, newEl)
                 && !reconciler.ForceRenderThroughWrapper(newEl)
                 && !DirtyContains(dirty, ref map, oldIdx, children, reconciler, ref existingControl)
-                && (!reconciler.HasActiveContextValues
+                && (!reconciler.MayHaveChangedContext
                     || map.At(oldIdx) < 0
                     || map.At(oldIdx) >= childCount
-                    || !reconciler.ShouldDeclineSkip(existingControl ??= map.ControlAt(oldIdx))))
+                    || !reconciler.ShouldDeclineSkip(existingControl ??= map.ControlAt(oldIdx), newEl)))
             {
                 reconciler.DebugElementsSkipped++;
                 // #721 — refresh Tag + cached gesture/drag dispatch closures on skip.
                 if ((newEl.HasCallbacks
-                        || Reconciler.HasGestureOrDragSlots(newEl.Modifiers)
-                        || Reconciler.HasGestureOrDragSlots(oldEl.Modifiers)
-                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl))
+                        || Reconciler.IsFlyoutDecorator(newEl)
+                        || GestureDispatch.HasGestureOrDragSlots(newEl.Modifiers)
+                        || GestureDispatch.HasGestureOrDragSlots(oldEl.Modifiers)
+                        || Reconciler.CallSiteChangedOnSkip(oldEl, newEl)
+                        || Reconciler.KeyframesRebuiltOnSkip(oldEl, newEl))
                     && map.At(oldIdx) >= 0
                     && map.At(oldIdx) < childCount
                     && (existingControl ??= map.ControlAt(oldIdx)) is FrameworkElement fe)
@@ -726,11 +800,11 @@ internal static class ChildReconciler
             if (panelIdx >= 0 && panelIdx < childCount)
             {
                 existingControl ??= map.ControlAt(oldIdx);
-                var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate);
+                var replacement = reconciler.UpdateChildTracked(oldEl, newEl, existingControl, requestRerender, out var unmountedByUpdate, childIndex: newIdx);
                 if (replacement is not null)
                 {
                     if (!unmountedByUpdate) reconciler.UnmountChild(existingControl);
-                    children.Replace(panelIdx, replacement);
+                    children.ReplaceUnmounted(panelIdx, existingControl, replacement);
                 }
             }
             suffixLen++;
@@ -761,7 +835,7 @@ internal static class ChildReconciler
                 if (ctrl is not null)
                 {
                     children.Insert(panelIndex++, ctrl);
-                    ApplyAmbientEnterIfActive(ctrl, newChildren[newStart + i], ambientKind);
+                    ApplyAmbientEnterIfActive(ctrl, newChildren[newStart + i], ambientKind, reconciler);
                 }
             }
             return;
@@ -823,19 +897,35 @@ internal static class ChildReconciler
             // must default to false for the unmatched-removal pass below.
             global::System.Array.Clear(matched, 0, oldMidLen);
 
-            // Build old key → index map
+            // Unkeyed children match by absolute position; they need no synthetic string
+            // unless an explicit key can collide with the legacy fallback namespace.
+            bool legacyFallback = false;
             for (int i = 0; i < oldMidLen; i++)
             {
-                var key = GetKey(oldChildren[oldStart + i], oldStart + i);
+                var key = oldChildren[oldStart + i].Key;
+                if (key is null) continue;
                 oldKeyMap[key] = i;
+                legacyFallback |= key.StartsWith("__pos_", StringComparison.Ordinal);
+            }
+            if (legacyFallback)
+            {
+                // Preserve last-wins shadowing even though CanUpdate later rejects
+                // keyed/unkeyed and runtime-type mismatches.
+                oldKeyMap.Clear();
+                for (int i = 0; i < oldMidLen; i++)
+                    oldKeyMap[GetKey(oldChildren[oldStart + i], oldStart + i)] = i;
             }
 
             // Map new keys to old indices
             for (int i = 0; i < newMidLen; i++)
             {
-                var key = GetKey(newChildren[newStart + i], newStart + i);
-                if (oldKeyMap.TryGetValue(key, out int oldIdx) &&
-                    reconciler.CanUpdate(oldChildren[oldStart + oldIdx], newChildren[newStart + i]))
+                var newChild = newChildren[newStart + i];
+                var key = legacyFallback ? GetKey(newChild, newStart + i) : newChild.Key;
+                int oldIdx = newStart + i - oldStart;
+                bool found = key is not null
+                    ? oldKeyMap.TryGetValue(key, out oldIdx)
+                    : (uint)oldIdx < (uint)oldMidLen;
+                if (found && reconciler.CanUpdate(oldChildren[oldStart + oldIdx], newChild))
                 {
                     newToOld[i] = oldIdx;
                     matched[oldIdx] = true;
@@ -1079,7 +1169,7 @@ internal static class ChildReconciler
             var ctrl = _reconciler.Mount(_newChildren[_newStart + newIdx], _requestRerender);
             if (ctrl is null) return false;
             _children.Insert(panelIdx, ctrl);
-            ApplyAmbientEnterIfActive(ctrl, _newChildren[_newStart + newIdx], _ambientKind);
+            ApplyAmbientEnterIfActive(ctrl, _newChildren[_newStart + newIdx], _ambientKind, _reconciler);
             return true;
         }
 
@@ -1111,11 +1201,12 @@ internal static class ChildReconciler
                 _newChildren[_newStart + newIdx],
                 existing,
                 _requestRerender,
-                out var unmountedByUpdate);
+                out var unmountedByUpdate,
+                childIndex: _newStart + newIdx);
             if (replacement is not null)
             {
                 if (!unmountedByUpdate) _reconciler.UnmountChild(existing);
-                _children.Replace(panelIdx, replacement);
+                _children.ReplaceUnmounted(panelIdx, existing, replacement);
             }
         }
     }
@@ -1329,11 +1420,11 @@ internal static class ChildReconciler
     /// continue to win when set; this is purely a default for the
     /// transactional case.
     /// </summary>
-    private static void ApplyAmbientEnterIfActive(UIElement ctrl, Element element, AnimationKind? ambientKind)
+    private static void ApplyAmbientEnterIfActive(UIElement ctrl, Element element, AnimationKind? ambientKind, Reconciler reconciler)
     {
         if (ambientKind is not { } kind) return;
         if (element.ElementTransition is not null) return;
-        Reconciler.ApplyAmbientEnterAnimation(ctrl, kind);
+        Reconciler.ApplyAmbientEnterAnimation(ctrl, kind, reconciler);
     }
 
     /// <summary>
@@ -1348,12 +1439,11 @@ internal static class ChildReconciler
         if (curve is null) return;
         try
         {
-            var visual = global::Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(ctrl);
-            var compositor = visual.Compositor;
-            var anim = Animation.AnimationHelper.CreateVector3ImplicitAnimation(compositor, "Offset", curve);
-            var coll = compositor.CreateImplicitAnimationCollection();
-            coll["Offset"] = anim;
-            visual.ImplicitAnimations = coll;
+            var visual = Animation.AnimationHelper.GetElementVisual(ctrl);
+            var anim = Animation.AnimationHelper.CreateVector3ImplicitAnimation(visual.Compositor, "Offset", curve);
+            // A declared layout, .Animate() or transition Offset key wins over the ambient move,
+            // and the element's other keys stay (spec 066 §6).
+            Animation.ImplicitAnimationSlots.Claim(ctrl, "Offset", Animation.ImplicitFeature.Move, 0, anim);
         }
         catch
         {
@@ -1402,6 +1492,15 @@ internal readonly struct DirtyChildIndices
 
     /// <summary>True when no child of the container leads to pending work.</summary>
     internal bool IsEmpty => _indexPlusOne == 0 && _indices is null && !_probeEachChild;
+
+    /// <summary>
+    /// The dirty indices in ascending order, or <see langword="null"/> for
+    /// <see cref="ProbeEachChild"/>. Empty when nothing is dirty.
+    /// </summary>
+    internal int[]? ToIndices() =>
+        _probeEachChild ? null
+        : _indexPlusOne != 0 ? [_indexPlusOne - 1]
+        : _indices ?? [];
 
     /// <summary>
     /// Whether the child at <paramref name="panelIndex"/> leads to a self-triggered component.
