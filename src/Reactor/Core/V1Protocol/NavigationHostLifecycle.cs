@@ -39,6 +39,7 @@ internal static class NavigationHostLifecycle
             LastRenderedRoute = currentRoute,
             CurrentChildElement = childElement,
             CurrentChildControl = childControl,
+            ChildContextStamp = reconciler.ContextStamp,
             RouteMap = routeMap,
             RequestRerender = requestRerender,
             HostTransition = element.Transition,
@@ -150,6 +151,7 @@ internal static class NavigationHostLifecycle
             }
 
             node.CurrentChildElement = newChildElement;
+            node.ChildContextStamp = reconciler.ContextStamp;
         }
         else
         {
@@ -180,6 +182,7 @@ internal static class NavigationHostLifecycle
 
             var oldChildControl = node.CurrentChildControl;
             var oldChildElement = node.CurrentChildElement;
+            var oldChildStamp = node.ChildContextStamp;
             var previousRoute = node.LastRenderedRoute;
 
             // Collect lifecycle hooks from old page BEFORE detach/unmount
@@ -210,6 +213,14 @@ internal static class NavigationHostLifecycle
                 newChildElement = cached.LastElement;
                 node.Cache.Remove(currentRoute);
                 wasCacheHit = true;
+                reconciler.ResumePendingRowRefreshes(cached.SuspendedRowRefreshes);
+                // Issue #1920: skip checks only look for stale consumers below a provider that
+                // changed in the current pass, and the cached page missed every pass since it
+                // was last reconciled. If a provider or theme changed anywhere meanwhile,
+                // recheck the restored page now. Rows left pending a refresh when the page was
+                // cached need the same: their refresh missed a change the stamp already covers.
+                bool contextMayHaveChanged = cached.ContextStamp != reconciler.ContextStamp
+                    || cached.SuspendedRowRefreshes is { Count: > 0 };
                 if (connectedKey is not null && newChildControl is { } cachedControl)
                 {
                     // Route payloads can change while the page is cached (for
@@ -220,13 +231,19 @@ internal static class NavigationHostLifecycle
                     foreach (var candidate in candidates) reconciler.ClaimNavigationConnectedElement(candidate);
                     try
                     {
-                        newChildControl = reconciler.Reconcile(newChildElement, refreshedElement, cachedControl, requestRerender);
+                        using (reconciler.EnterContextRecheck(contextMayHaveChanged))
+                            newChildControl = reconciler.Reconcile(newChildElement, refreshedElement, cachedControl, requestRerender);
                         newChildElement = refreshedElement;
                     }
                     finally
                     {
                         foreach (var candidate in candidates) reconciler.ReleaseNavigationConnectedElement(candidate);
                     }
+                }
+                else if (contextMayHaveChanged && newChildControl is { } restoredControl && newChildElement is not null)
+                {
+                    using (reconciler.EnterContextRecheck(true))
+                        newChildControl = reconciler.Reconcile(newChildElement, newChildElement, restoredControl, requestRerender);
                 }
             }
             else
@@ -242,12 +259,30 @@ internal static class NavigationHostLifecycle
             {
                 if (!wasCacheHit && newChildControl is not null)
                     reconciler.UnmountChild(newChildControl);
+                else if (wasCacheHit && newChildControl is not null && node.Cache is not null)
+                {
+                    // The restored page stays parked: back into the cache, with its pending row
+                    // refreshes set aside again so they don't keep skip checks on (issue #1920).
+                    node.Cache.Add(currentRoute, new Navigation.CachedPage
+                    {
+                        MountedControl = newChildControl,
+                        LastElement = newChildElement,
+                        LastAccessed = DateTime.UtcNow,
+                        CacheMode = node.CacheMode,
+                        ContextStamp = reconciler.ContextStamp,
+                        SuspendedRowRefreshes = reconciler.SuspendPendingRowRefreshes(newChildControl),
+                    });
+                }
                 return null;
             }
+
+            // Only now: a cancelled restore is tried again on every pass, and this can ask for one.
+            if (wasCacheHit) reconciler.CachedPageRestored = true;
 
             // Update node state immediately
             node.CurrentChildElement = newChildElement;
             node.CurrentChildControl = newChildControl;
+            node.ChildContextStamp = reconciler.ContextStamp;
             node.LastRenderedRoute = currentRoute;
 
             // Action to finalize the old page (cache or unmount)
@@ -264,6 +299,8 @@ internal static class NavigationHostLifecycle
                     {
                         MountedControl = oldCtrl,
                         LastElement = oldElem,
+                        ContextStamp = oldChildStamp,
+                        SuspendedRowRefreshes = reconciler.SuspendPendingRowRefreshes(oldCtrl),
                         LastAccessed = DateTime.UtcNow,
                         CacheMode = node.CacheMode,
                     });
@@ -282,8 +319,8 @@ internal static class NavigationHostLifecycle
             if (useAnimation)
             {
                 // Mount new content at Opacity 0 alongside old content
-                var inVisual = ElementCompositionPreview.GetElementVisual(newChildControl!);
-                ElementPool.MarkCompositorTainted(newChildControl!);
+                var inVisual = global::Microsoft.UI.Reactor.Animation.AnimationHelper.GetElementVisual(newChildControl!);
+                ElementPool.ExcludeFromPool(newChildControl!);
                 inVisual.Opacity = 0;
                 grid.Children.Add(newChildControl!);
                 node.TransitionInProgress = true;

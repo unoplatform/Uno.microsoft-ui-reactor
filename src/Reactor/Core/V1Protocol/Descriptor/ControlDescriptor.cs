@@ -333,7 +333,19 @@ public sealed class ControlDescriptor<TElement, TControl>
     /// <see cref="Controlled{TValue,TArgs}"/>: unset skips writes, set values
     /// perform a bare initial write and a suppressed write on control drift.
     /// Subscription is gated on <paramref name="callback"/> returning non-null
-    /// on the mounted element.</para></summary>
+    /// on the mounted element.</para>
+    ///
+    /// <para><paramref name="valueDiffEcho"/> replaces the Update write's
+    /// suppress-counter token with the spec 047 §8 value-diff arm, which the
+    /// trampoline consumes on the next change event and which drops that event
+    /// only when its readback matches the written value.
+    /// <paramref name="armOnMount"/> (requires <paramref name="valueDiffEcho"/>)
+    /// arms the Mount write too. Set it when the control raises its change
+    /// event after the write returns (e.g. <c>RichEditBox</c>'s
+    /// <c>Document.SetText</c>) and the trampoline cannot tell that echo apart
+    /// on its own: the echo lands after the trampoline is wired and would
+    /// otherwise reach the callback. The <paramref name="set"/> lambda stays a
+    /// plain write; the entry does the arming.</para></summary>
     public ControlDescriptor<TElement, TControl> HandCodedControlled<TPayload, TValue, TDelegate>(
         Func<TElement, Optional<TValue>> get,
         Action<TControl, TValue> set,
@@ -344,12 +356,13 @@ public sealed class ControlDescriptor<TElement, TControl>
         Func<TPayload, bool> slotIsNull,
         Action<TPayload, TDelegate> setSlot,
         IEqualityComparer<TValue>? comparer = null,
-        bool valueDiffEcho = false)
+        bool valueDiffEcho = false,
+        bool armOnMount = false)
         where TPayload : class, new()
         where TDelegate : Delegate
     {
         _properties.Add(new HandCodedControlledPropEntry<TElement, TControl, TPayload, TValue, TDelegate>(
-            get, set, readBack, subscribe, callback, trampoline, slotIsNull, setSlot, comparer, valueDiffEcho));
+            get, set, readBack, subscribe, callback, trampoline, slotIsNull, setSlot, comparer, valueDiffEcho, armOnMount));
         return this;
     }
 
@@ -408,7 +421,7 @@ public sealed class ControlDescriptor<TElement, TControl>
     /// per-value get/set lambdas of <see cref="OneWayConditional{TValue}"/>
     /// can't: comparing one element field while writing a derived value
     /// elsewhere, or multi-source error context like
-    /// <c>Path.PathDataString</c>'s XamlReader/PathDataParser branches.
+    /// <c>Path.PathDataString</c>'s path-markup converter/pre-built Geometry branches.
     ///
     /// <para><b>When to reach for it:</b> only when the standard entries
     /// can't express the diff or the write. Imperative entries skip the
@@ -436,7 +449,9 @@ public sealed class ControlDescriptor<TElement, TControl>
     /// <see cref="MountContext"/> / <see cref="UpdateContext"/> so they can
     /// call engine-internal helpers for bindings without owned child lifetime.
     ///
-    /// <para>For an owned secondary Element slot, use
+    /// <para>For a control property that shows an owned child element (optionally
+    /// falling back to a string), use <see cref="ElementSlot"/>. For other bindings
+    /// that own a child, use
     /// <see cref="ImperativeBridged(Action{MountContext,TControl,TElement},Action{UpdateContext,TControl,TElement,TElement},Action{UnmountContext,TControl})"/>
     /// so the mounted child also receives terminal teardown. This overload
     /// is for bindings that do not own child lifetime.</para>
@@ -452,12 +467,13 @@ public sealed class ControlDescriptor<TElement, TControl>
         return this;
     }
 
-    /// <summary>Engine-bridged entry with terminal teardown, for owned secondary
-    /// Element slots. Unmount the child while it is still parented, then detach it.
+    /// <summary>Engine-bridged entry with terminal teardown, for bindings that own a
+    /// child element. A plain text-or-element slot is simpler as <see cref="ElementSlot"/>,
+    /// which owns its child's lifetime for you. Unmount the child while it is still parented, then detach it.
     /// The callback runs before, and independently of, the descriptor's
     /// <see cref="OnUnmount"/> hook. Declaring this callback roots a ReactorState
     /// per control, including keyless controls without element callbacks.
-    /// For example, Expander.HeaderTemplate owns a secondary Element child while
+    /// For example, Expander.HeaderContent owns a secondary Element child while
     /// the primary children strategy owns Content. Pair it with OneWayConditional
     /// for a string Header fallback when the Element slot is null.</summary>
     public ControlDescriptor<TElement, TControl> ImperativeBridged(
@@ -469,12 +485,37 @@ public sealed class ControlDescriptor<TElement, TControl>
         return this;
     }
 
+    /// <summary>Adds an owned element slot: a control property that shows a Reactor child element,
+    /// optionally falling back to a string when no element is declared. The slot mounts, reconciles
+    /// and tears down its child, and releases only values it wrote. See
+    /// <see cref="ElementSlotOptions{TElement,TControl}"/> for the rules.
+    /// <code>
+    /// descriptor.ElementSlot(new ElementSlotOptions&lt;MyElement, MyControl&gt;
+    /// {
+    ///     GetChild    = static e =&gt; e.HeaderContent,
+    ///     GetText     = static e =&gt; e.Header,
+    ///     GetProperty = static () =&gt; MyControl.HeaderProperty,
+    ///     Write       = static (c, v) =&gt; c.Header = v,
+    /// });
+    /// </code>
+    /// <para>The <c>[WrapElementSlot]</c> generator emits this call. A control only pays for what
+    /// its slot uses: an attached property holding the slot's own child, and another holding the
+    /// value to give back, each written only when there is one. Declare <see cref="Factory"/> or
+    /// <see cref="PoolPolicy"/> before calling this (both are init-only, so an object initializer
+    /// always does).</para></summary>
+    public ControlDescriptor<TElement, TControl> ElementSlot(ElementSlotOptions<TElement, TControl> options)
+    {
+        _properties.Add(new ElementSlotPropEntry<TElement, TControl>(
+            options, reactorCreatesControl: Factory is null && PoolPolicy is null));
+        return this;
+    }
+
     /// <summary>§14 Phase 3-final — engine-bridged one-way property. Same
     /// diff-and-write contract as <see cref="OneWayConditional{TValue}"/>,
     /// but the set lambda receives the <see cref="Reconciler"/> and the
-    /// rerender callback so it can call engine-internal helpers like
-    /// <c>Reconciler.CreateFlyoutForDescriptor</c>. Used by the
-    /// button-family Flyout port.</summary>
+    /// rerender callback so it can call engine-internal helpers. For a
+    /// binding that must see the previous value too, use
+    /// <see cref="ImperativeBridged(Action{MountContext, TControl, TElement}, Action{UpdateContext, TControl, TElement, TElement})"/>.</summary>
     public ControlDescriptor<TElement, TControl> OneWayBridged<TValue>(
         Func<TElement, TValue> get,
         OneWayBridgedSetter<TControl, TValue> set,

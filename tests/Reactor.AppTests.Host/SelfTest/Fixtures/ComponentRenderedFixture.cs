@@ -188,6 +188,145 @@ internal class ComponentRendered_ReasonsAndIdsFollowTheReconciler(Harness h) : S
 }
 
 /// <summary>
+/// Both hosts name their root only while the event is enabled, yet still count the renders that ran
+/// before anyone listened: the first traced render is a <c>state</c> one, not a <c>mount</c>.
+/// </summary>
+internal class ComponentRendered_RootNameIsBuiltOnlyWhenTraced(Harness h) : SelfTestFixtureBase(h)
+{
+    public override async Task RunAsync()
+    {
+        if (ComponentRenderTrace.IsEnabled)
+        {
+            H.Skip("ComponentRendered_DeferredRootName", "another listener has the event enabled");
+            return;
+        }
+
+        var windowRoot = new RenderedDeferredNameRoot<int>();
+        H.CreateHost().Mount(windowRoot);
+        await Harness.Render();
+        await Check("Window", windowRoot, "RenderedDeferredNameRoot<Int32>");
+
+        var hostControl = new ReactorHostControl();
+        var controlRoot = new RenderedDeferredNameRoot<long>();
+        hostControl.Mount(controlRoot);
+        H.SetContent(new Microsoft.UI.Xaml.Controls.Border { Child = hostControl });
+        await Check("HostControl", controlRoot, "RenderedDeferredNameRoot<Int64>");
+        hostControl.Dispose();
+        H.SetContent(null);
+    }
+
+    private async Task Check<T>(string host, RenderedDeferredNameRoot<T> root, string expectedName)
+    {
+        H.Check($"ComponentRendered_{host}_RendersWithTracingOff",
+            await Harness.WaitFor(() => root.Renders > 0, maxPasses: 32, perPassMs: 10));
+        root.Bump?.Invoke();
+        H.Check($"ComponentRendered_{host}_UpdatesWithTracingOff",
+            await Harness.WaitFor(() => root.Renders > 1, maxPasses: 32, perPassMs: 10));
+        H.Check($"ComponentRendered_{host}_NameNotBuiltWithTracingOff",
+            !ComponentNames.s_genericNames.TryGetValue(root.GetType(), out _));
+
+        var events = new List<ReactorEvent>();
+        using var subscription = ReactorTrace.Subscribe(
+            e => { if (e.EventName == nameof(ReactorEventSource.ComponentRendered)) lock (events) events.Add(e); },
+            EventLevel.Verbose,
+            ReactorEventSource.Keywords.RenderDetail);
+        if (!ComponentRenderTrace.IsEnabled)
+        {
+            H.Skip($"ComponentRendered_{host}_TracedNameAndReason", "EventSource disabled (NativeAOT)");
+            return;
+        }
+
+        root.Bump?.Invoke();
+        H.Check($"ComponentRendered_{host}_TracedNameAndReason", await Harness.WaitFor(
+            () =>
+            {
+                lock (events)
+                    return events.Any(e => (string)e.Payload[0]! == expectedName
+                        && (string)e.Payload[2]! == ComponentRenderTrace.Reasons.State);
+            },
+            maxPasses: 32, perPassMs: 10));
+    }
+}
+
+/// <summary>Attaching each routed-event trampoline reports its event and the control's type, once.</summary>
+internal class EventTrampoline_AttachedReportsEventAndControl(Harness h) : SelfTestFixtureBase(h)
+{
+    public override async Task RunAsync()
+    {
+        var attached = new List<(string Event, string Control)>();
+        using var subscription = ReactorTrace.Subscribe(
+            e =>
+            {
+                if (e.EventName == nameof(ReactorEventSource.EventTrampolineAttached))
+                    lock (attached) attached.Add(((string)e.Payload[0]!, (string)e.Payload[1]!));
+            },
+            EventLevel.Verbose,
+            ReactorEventSource.Keywords.EventDispatch);
+        if (!ReactorEventSource.Log.IsEnabled(EventLevel.Verbose, ReactorEventSource.Keywords.EventDispatch))
+        {
+            H.Skip("EventTrampoline_Attached", "EventSource disabled (NativeAOT)");
+            return;
+        }
+
+        // One Border per handler, mounted in order, so a name reported by the wrong site shows up
+        // even when two sites swap names.
+        H.CreateHost().Mount(ctx =>
+        {
+            var (n, setN) = ctx.UseState(0);
+            return VStack([
+                TextBlock($"trampoline pass {n}"),
+                Button("reattach", () => setN(n + 1)),
+                .. Handlers(n).Select(h => h.Attach(Border(TextBlock(h.Event)))),
+            ]);
+        });
+        await Harness.Render();
+
+        var expected = Handlers(0).Select(h => (h.Event, "Border")).ToList();
+        List<(string Event, string Control)> mounted;
+        lock (attached) mounted = attached.Where(a => a.Control == "Border").ToList();
+        Console.WriteLine("# attached: " + string.Join(", ", mounted.Select(a => a.Event)));
+        H.Check("EventTrampoline_Attached_EveryHandlerOnceByName", mounted.SequenceEqual(expected));
+
+        H.ClickButton("reattach");
+        await Harness.Render();
+        H.Check("EventTrampoline_Attached_Rerendered", H.FindText("trampoline pass 1") is not null);
+        lock (attached)
+            H.Check("EventTrampoline_Attached_NewHandlersReuseTrampolines",
+                attached.Count(a => a.Control == "Border") == expected.Count);
+    }
+
+    // Captures the pass number so every render hands over new delegates.
+    private static (string Event, Func<BorderElement, BorderElement> Attach)[] Handlers(int pass)
+    {
+        void Handle() => GC.KeepAlive(pass);
+        return
+        [
+            ("SizeChanged", b => b.OnSizeChanged((_, _) => Handle())),
+            ("PointerPressed", b => b.OnPointerPressed((_, _) => Handle())),
+            ("PointerMoved", b => b.OnPointerMoved((_, _) => Handle())),
+            ("PointerReleased", b => b.OnPointerReleased((_, _) => Handle())),
+            ("PointerEntered", b => b.OnPointerEntered((_, _) => Handle())),
+            ("PointerExited", b => b.OnPointerExited((_, _) => Handle())),
+            ("PointerCanceled", b => b.OnPointerCanceled((_, _) => Handle())),
+            ("PointerCaptureLost", b => b.OnPointerCaptureLost((_, _) => Handle())),
+            ("PointerWheelChanged", b => b.OnPointerWheelChanged((_, _) => Handle())),
+            ("Tapped", b => b.OnTapped((_, _) => Handle())),
+            ("DoubleTapped", b => b.OnDoubleTapped((_, _) => Handle())),
+            ("RightTapped", b => b.OnRightTapped((_, _) => Handle())),
+            ("Holding", b => b.OnHolding((_, _) => Handle())),
+            ("KeyDown", b => b.OnKeyDown((_, _) => Handle())),
+            ("KeyUp", b => b.OnKeyUp((_, _) => Handle())),
+            ("PreviewKeyDown", b => b.OnPreviewKeyDown((_, _) => Handle())),
+            ("PreviewKeyUp", b => b.OnPreviewKeyUp((_, _) => Handle())),
+            ("CharacterReceived", b => b.OnCharacterReceived((_, _) => Handle())),
+            ("GotFocus", b => b.OnGotFocus((_, _) => Handle())),
+            ("LostFocus", b => b.OnLostFocus((_, _) => Handle())),
+            ("AccessKeyDisplayRequested", b => b.OnAccessKeyDisplayRequested((_, _) => Handle())),
+        ];
+    }
+}
+
+/// <summary>
 /// The other host and the error path: a <see cref="ReactorHostControl"/>'s root reports
 /// <c>mount</c> then <c>state</c> under one id that resolves to its content, and a root
 /// whose Render() throws still reports the render (as a throwing child component does).
@@ -217,7 +356,7 @@ internal class ComponentRendered_HostControlRootAndThrowingRoot(Harness h) : Sel
         var root = new RenderedHostControlRoot();
         hostControl.Mount(root);
         H.SetContent(new Microsoft.UI.Xaml.Controls.Border { Child = hostControl });
-        // A standalone ReactorHostControl is not ReactorApp.ActiveHost, so Harness.Render()
+        // A standalone ReactorHostControl isn't a host Harness.Render() drains, so Harness.Render()
         // cannot await its loop; poll instead.
         H.Check("ComponentRendered_HostControl_RootMount", await Harness.WaitFor(
             () => For(nameof(RenderedHostControlRoot)).Any(e => (string)e.Payload[2]! == ComponentRenderTrace.Reasons.Mount),
@@ -1310,6 +1449,82 @@ internal class ComponentRendered_ReentrantMountDefersRetirement(Harness h) : Sel
 }
 
 /// <summary>
+/// A function root that mounts a replacement function root from its own first Render(): the
+/// outgoing root's <c>ComponentRendered</c> must keep its own componentId, not adopt the
+/// replacement's (the host snapshots the rendering root's context; <c>_funcContext</c>
+/// already belongs to the replacement by the time the outgoing render is reported).
+/// </summary>
+internal class ComponentRendered_ReentrantFunctionRootKeepsItsId(Harness h) : SelfTestFixtureBase(h)
+{
+    public override async Task RunAsync()
+    {
+        var events = new List<ReactorEvent>();
+        using var subscription = ReactorTrace.Subscribe(
+            e => { if (e.EventName == nameof(ReactorEventSource.ComponentRendered)) lock (events) events.Add(e); },
+            EventLevel.Verbose,
+            ReactorEventSource.Keywords.RenderDetail);
+        if (!ComponentRenderTrace.IsEnabled)
+        {
+            H.Skip("ComponentRendered_ReentrantFunctionRoot_Host", "EventSource disabled (NativeAOT)");
+            H.Skip("ComponentRendered_ReentrantFunctionRoot_HostControl", "EventSource disabled (NativeAOT)");
+            return;
+        }
+
+        List<(string Text, long Id)> RootMounts()
+        {
+            lock (events)
+            {
+                var roots = events
+                    .Where(e => (string)e.Payload[0]! == nameof(FuncElement) && (string)e.Payload[2]! == ComponentRenderTrace.Reasons.Mount)
+                    .Select(e => ((string)e.Payload[0]!, (long)e.Payload[1]!))
+                    .ToList();
+                events.Clear();
+                return roots;
+            }
+        }
+
+        var host = H.CreateHost();
+        bool replaced = false;
+        host.Mount(_ =>
+        {
+            if (!replaced)
+            {
+                replaced = true;
+                host.Mount(_ => TextBlock("reentrant fn replacement"));
+            }
+            return TextBlock("reentrant fn original");
+        });
+        await Harness.Render();
+        await Harness.WaitFor(() => H.FindText("reentrant fn replacement") is not null, maxPasses: 32, perPassMs: 10);
+        var hostRoots = RootMounts();
+        Console.WriteLine("# reentrant fn host roots: " + string.Join(", ", hostRoots.Select(r => r.Id)));
+        H.Check("ComponentRendered_ReentrantFunctionRoot_Host",
+            hostRoots.Count >= 2 && hostRoots.Select(r => r.Id).Distinct().Count() == hostRoots.Count);
+
+        var control = new ReactorHostControl();
+        bool controlReplaced = false;
+        control.Mount(_ =>
+        {
+            if (!controlReplaced)
+            {
+                controlReplaced = true;
+                control.Mount(_ => TextBlock("reentrant control fn replacement"));
+            }
+            return TextBlock("reentrant control fn original");
+        });
+        H.SetContent(new Microsoft.UI.Xaml.Controls.Border { Child = control });
+        await Harness.WaitFor(() => H.FindText("reentrant control fn replacement") is not null, maxPasses: 32, perPassMs: 10);
+        await control.WaitForIdleAsync();
+        var controlRoots = RootMounts();
+        Console.WriteLine("# reentrant fn control roots: " + string.Join(", ", controlRoots.Select(r => r.Id)));
+        H.Check("ComponentRendered_ReentrantFunctionRoot_HostControl",
+            controlRoots.Count >= 2 && controlRoots.Select(r => r.Id).Distinct().Count() == controlRoots.Count);
+        control.Dispose();
+        H.SetContent(null);
+    }
+}
+
+/// <summary>
 /// A listener that disposes itself from the event's own callback: the mount that reported
 /// the render must not map the new wrapper afterwards, since nothing is mapped while the
 /// event is off.
@@ -1438,8 +1653,17 @@ internal sealed class RenderedThrowingCleanupRoot : Component
 // fails and whose handler asks to propagate.
 internal sealed class RenderedNestedPropagatingRoot(Window window, List<ReactorHost> created) : Component
 {
+    // When set, only the first render propagates; later ones render normally.
+    public bool PropagateOnce { get; init; }
+    public Action? Bump { get; private set; }
+    private bool _propagated;
+
     public override Element Render()
     {
+        var (n, setN) = UseState(0);
+        Bump = () => setN(n + 1);
+        if (PropagateOnce && _propagated) return TextBlock($"propagated root recovered {n}");
+        _propagated = true;
         var nested = new ReactorHost(window) { RenderErrorHandler = e => { e.Propagate(); return null; } };
         created.Add(nested);
         nested.Mount(_ => throw new InvalidOperationException("ComponentRendered selftest: nested render propagated"));
@@ -1660,6 +1884,20 @@ internal sealed class RenderedPassFailureRoot : Component
 
     public override Element Render() =>
         TextBlock("pass failure root").Set(_ => throw new InvalidOperationException(Message));
+}
+
+internal sealed class RenderedDeferredNameRoot<T> : Component
+{
+    public Action? Bump;
+    public int Renders;
+
+    public override Element Render()
+    {
+        var (n, setN) = UseState(0);
+        Bump = () => setN(n + 1);
+        Renders++;
+        return TextBlock($"deferred name root {n}");
+    }
 }
 
 internal sealed class RenderedHostControlRoot : Component

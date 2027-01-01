@@ -26,7 +26,8 @@ claim that the hosted review used a particular model without service evidence.
   in-scope code, test and doc fixes; commits and normal pushes to the PR's head branch;
   editing the PR body; requesting Copilot review; replying to review threads;
   resolving **Copilot and `github-code-quality`** threads; re-running failed CI jobs;
-  and setting the lifecycle labels below. Human threads get a reply but are left for
+  and setting the lifecycle labels below, plus `regression` on the PR and the bug it
+  fixes (Phase 3). Human threads get a reply but are left for
   that reviewer to resolve.
 - It does **not** allow: merging, enabling auto-merge, bypassing protection,
   force-pushing without an explicit lease, dismissing a human's review, editing other
@@ -67,7 +68,7 @@ round N: requested@<sha>, verdict, threads handled (id → fixed@<sha> | dispute
 CI state, blocker/owner/next step, wakeup configured (yes/no)
 ```
 
-A PR managed by this skill has exactly one lifecycle label. Leave all other labels alone.
+A PR managed by this skill has exactly one lifecycle label. Leave all other labels alone, except `regression` (Phase 3).
 
 | Label | Meaning |
 |-------|---------|
@@ -124,9 +125,14 @@ the report:
 - If you changed anything, commit (`Address pr-review findings`) and push. If every
   finding was disputed, there's nothing to commit; go straight to the checkpoint.
 
-Record `pr-review: done@<sha>` in the checkpoint. **Don't run `pr-review` again in later
+Record `pr-review: done@<sha>` in the checkpoint. `pr-review` already retries a failed
+dimension once; if its report still shows any dimension `✗ skipped`, record
+`pr-review: partial@<sha> (skipped: <dimensions>)` instead, and name the
+gap in the Phase 3 summary rather than presenting the PR as fully reviewed. A
+cross-family check reported as unavailable is a disclosed limitation, not a skip.
+**Don't run `pr-review` again in later
 rounds.** The Copilot loop reviews every later change. If the skill is invoked again
-on a PR whose checkpoint shows `pr-review` done, resume at Phase 3 (it's safe to repeat
+on a PR whose checkpoint shows `pr-review` done or partial, resume at Phase 3 (it's safe to repeat
 and makes sure the body is current), then continue to Phase 4. If there's no
 checkpoint but the PR already has a lifecycle label, ask the user whether to repeat
 the pass instead of guessing.
@@ -139,6 +145,10 @@ Describe the **final change**, not the agent's rounds: the problem, what's diffe
 now, the validation commands **with their results**, and real risks. For visual
 changes, use real screenshots (`github-pr-media` when available). Leave out file
 lists, finding IDs, round logs, and transcripts.
+
+If the PR fixes a bug, check that the body has a `Regressed by` line and that a named
+cause also has the `regression` label, following `AGENTS.md` → *Bug-fix PRs name what
+caused the bug*. Add whatever is missing.
 
 Before you edit an existing body, read the live version and keep any human edits. Use
 the update tool's `base_sha` guard. If the edit fails because the body changed, re-read

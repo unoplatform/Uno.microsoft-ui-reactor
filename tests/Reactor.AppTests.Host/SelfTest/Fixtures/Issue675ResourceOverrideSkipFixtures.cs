@@ -321,6 +321,20 @@ internal static class Issue675ResourceOverrideSkipFixtures
             H.Check("Issue675_Removal_KeyARemains", fe.Resources.ContainsKey("KeyA"));
             H.Check("Issue675_Removal_StaleKeyBRemoved", !fe.Resources.ContainsKey("KeyB"));
 
+            var reconciler = new Reconciler();
+            var before = TextBlock("same") with { ResourceOverrides = second };
+            var mounted = (TextBlock)reconciler.Mount(before, static () => { })!;
+            var recased = second with
+            {
+                Literals = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase) { ["keya"] = brushA }
+            };
+            var after = before with { ResourceOverrides = recased };
+            H.Check("Issue675_Removal_OriginalCasing", ReferenceEquals(mounted.Resources["KeyA"], brushA));
+            reconciler.Reconcile(before, after, mounted, static () => { });
+            H.Check("Issue675_Removal_MatchesWinUIKeyCasing",
+                !mounted.Resources.ContainsKey("KeyA") && ReferenceEquals(mounted.Resources["keya"], brushA));
+            reconciler.UnmountChild(mounted);
+
             return Task.CompletedTask;
         }
     }
@@ -475,6 +489,7 @@ internal static class Issue675ResourceOverrideSkipFixtures
                 return false;
             cell.Tag = Marker;
             seen.Add(cell, Marker);
+            Harness.ReleaseWrapperForCollection(cell);
             return ResourceBrush(cell, TargetKey) is not null;
         }
     }
@@ -555,6 +570,7 @@ internal static class Issue675ResourceOverrideSkipFixtures
                 return false;
             cell.Resources[SentinelKey] = MakeBrush(70, 80, 90);
             seen.Add(cell, SentinelKey);
+            Harness.ReleaseWrapperForCollection(cell);
             return ResourceBrush(cell, PreviousKey) is not null;
         }
     }

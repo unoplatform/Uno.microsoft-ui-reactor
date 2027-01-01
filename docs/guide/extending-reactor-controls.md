@@ -1,4 +1,10 @@
 
+# Extending Reactor with Native Controls
+
+How to wrap a native Windows control as a Reactor element — a third-party
+WinUI control, a custom `Control` subclass, or an existing WinUI control
+that the built-in catalog has not yet covered.
+
 Microsoft.UI.Reactor (Reactor) ships handlers for the built-in WinUI
 control gallery, but the protocol that drives them is the same surface
 authors use to add their own native controls. The contract you wire
@@ -18,17 +24,12 @@ writing a line of imperative interpreter code. Read the reference
 companion [The Control Reconciler Protocol](control-reconciler-protocol.md)
 for the model the steps here plug into.
 
-# Extending Reactor with Native Controls
-
-The audience is anyone wrapping a native Windows control — a third-
-party WinUI control, a custom `Control` subclass, or an existing WinUI
-control that the built-in catalog has not yet covered. The walk-through
-ports `Microsoft.UI.Xaml.Controls.RatingControl` end-to-end so the
-shape of every step is concrete; the patterns transfer to anything
+The walk-through ports `Microsoft.UI.Xaml.Controls.RatingControl` end-to-end
+so the shape of every step is concrete; the patterns transfer to anything
 that descends from `FrameworkElement`. Cross-reference the built-in
-descriptors in `src/Reactor/Core/V1Protocol/Descriptor/Descriptors/`
-as you adapt the example — they are the production examples of every
-shape this page mentions.
+descriptors in `src/Reactor/Core/V1Protocol/Descriptor/Descriptors/` as you
+adapt the example — they are the production examples of every shape this
+page mentions.
 
 ## The four-step playbook
 
@@ -446,6 +447,15 @@ is the canonical example of `.HandCodedEvent` — including the
 short-circuit for `IsDisabledFocusable` and the
 `Reconciler.GetElementTag` tag refresh.
 
+A control that takes a Reactor `Command` binds it like `Button(Command)` with
+the public `CommandBindings` helpers: gate the click subscription on
+`CommandBindings.EffectiveCallback(el.OnClick, el.Command)`, have the trampoline
+call `OnClick` when present and otherwise `CommandBindings.Invoke(command)` when
+`command.IsEnabled`, and add `.BindCommand(static e => e.Command)` for the enabled
+state, tooltip, accelerator and access key. Pass `applyDescription: false` when
+the control already shows the description. Wrappers generated with
+`[GenerateReactorWrapper]` emit exactly this for `ButtonBase`-derived controls.
+
 ## Step 5 — Declare a child strategy
 
 `StarMeterElement` is a leaf, so the descriptor declares
@@ -471,12 +481,17 @@ non-notifying list becomes an observable collection at mount. Generated
 wrappers provide this automatically. Element items reconcile incrementally
 and preserve keyed control identity; see
 [Dynamic flat items](control-reconciler-protocol.md#dynamic-flat-items).
-Secondary Element slots can own their teardown through
-`.ImperativeBridged(mount, update, unmount)`; `[WrapElementSlot]` generates
-that binding automatically. Unmount the owned child while it is still
-parented, then detach it. Property teardown runs before the descriptor's
-own `OnUnmount`; an undeclared generated slot leaves the control's
-constructor default untouched.
+A secondary Element slot, or a `Content` that takes either a string or an
+element, is an `.ElementSlot(options)` entry; `[WrapElementSlot]` and
+inferred slots generate it. Reactor owns the child's lifetime: it mounts and
+reconciles it, tears it down on removal or unmount, and releases only values
+the slot wrote. Setters run after it, so a `.Set(...)` that writes the same
+property wins. An undeclared slot leaves the control's constructor default
+untouched, and a slot on a dependency property puts back the local value it
+found (such as a constructor default) when it releases. For any other
+secondary binding that owns a child, use
+`.ImperativeBridged(mount, update, unmount)` and unmount the child while it
+is still parented, then detach it.
 
 The standard strategies cover everything in the built-in catalog. The
 `Imperative<TElement, TControl>` escape hatch exists for the case
@@ -484,7 +499,22 @@ where none of them fit — for example, a control whose children live
 on three different non-collection properties that must reconcile
 together. Reach for it last; you give up the engine's keyed reconcile
 and lose descendant component state across re-renders that touch the
-imperative slot.
+imperative slot. The engine cannot see imperative slots, so set the
+strategy's `Unmount` to tear down the children `Reconcile` mounted.
+A control without an element tag skips that callback and is torn down
+by the engine's generic child walk instead, so keep owned children
+where that walk finds them (a `ContentControl`'s `Content`, a panel's
+`Children`). That walk also tears down and pools anything else in those
+slots, so when a slot can hold UI the handler does not own, tag the
+control with `Reconciler.SetElementTag` to keep the callback in charge.
+The same holds for context: when a provider changes above a component
+that skips its render, Reactor looks for consumers through the standard
+strategies, `.ElementSlot` and that generic walk, so a consumer in an
+`Imperative` or `.ImperativeBridged` slot anywhere else keeps the old
+value until its control is updated for another reason. A `SingleContent`
+or `NamedSlot` without `GetCurrentChild` can't be read back either: only
+that walk finds its child, for context and for teardown, so set it unless
+the slot is one that walk reaches.
 
 ## Step 6 — Wrap the constructor in a factory holder, then use it
 
@@ -833,8 +863,9 @@ against the public surface only).
 descriptor and the handler instance are registered once per host.
 Per-control state needs to live on the **control** — either on the
 attached state DP (use `Reconciler.SetElementTag` / `GetElementTag`)
-or on the typed event payload box (use
-`Reconciler.GetOrCreateControlEventPayload<TPayload>`). The pool
+or on the typed event payload box (declare it through the
+`HandCodedEvent<TPayload, …>` / `HandCodedControlled<TPayload, …>`
+descriptor builders, whose `slotIsNull` / `setSlot` pair manages the box). The pool
 reset contract clears both on `ReturnControl`; descriptor-level state
 survives pool rent and corrupts the next mount.
 
@@ -894,6 +925,14 @@ the multi-event control patterns (`TextBox`'s `Text` +
 contract — once consumers depend on it, you cannot drop or rename it
 without churn. Add fields as components need them, not preemptively.
 
+**Leave the common modifiers to the framework.** Don't add `Padding`,
+`Foreground`, `IsEnabled` or similar fields to your element record, and
+don't write them in your descriptor. Consumers chain `.Padding(...)`,
+`.Foreground(...)` and the rest on any element, and the reconciler applies,
+diffs and releases them for you. Those modifiers are declared once in
+Reactor's modifier schema, so adding a new one is a change to Reactor
+itself, not to a control.
+
 **Test the round trip with the existing fixture harness.** Add a
 fixture in `tests/Reactor.AppTests.Host/SelfTest/Fixtures/` that
 drives your control via an automation peer
@@ -913,11 +952,12 @@ six body sections above are the recipe; [the protocol page](control-reconciler-p
 specification it implements. The two pages together are the complete
 contract — bookmark both.
 
-**Keep devtools-adjacent hooks in the optional package.** Control helpers
-that only serve the `--devtools` MCP/preview surface belong in
-`Microsoft.UI.Reactor.Devtools`, not core `Microsoft.UI.Reactor`. That
-keeps retail apps from resolving or shipping devtools implementation IL
-unless they add the optional package and enable `Reactor.DevtoolsSupport`.
+**Keep devtools-adjacent hooks out of core.** Control helpers that only
+serve the `--devtools run` preview surface belong in the (deprecated)
+`Microsoft.UI.Reactor.Devtools` package, not core `Microsoft.UI.Reactor`,
+so retail apps never resolve or ship that IL. New inspector hooks go
+through the public `ReactorDiagnostics` APIs that the WinUI DevTools read,
+gated by `Reactor.DevtoolsSupport`.
 
 ## Next Steps
 

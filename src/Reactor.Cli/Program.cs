@@ -70,7 +70,7 @@ if (arg == "docs")
 
 if (arg == "devtools")
 {
-    return Microsoft.UI.Reactor.Cli.Devtools.DevtoolsSupervisor.Run(args.Skip(1).ToArray());
+    return Microsoft.UI.Reactor.Cli.Devtools.DevtoolsRemoved.Run(args.Skip(1).ToArray(), Console.Error);
 }
 
 if (arg == "check")
@@ -128,7 +128,7 @@ void ShowHelp()
     Console.WriteLine("  --version, -v    Show version information");
     Console.WriteLine("  --skill          Print the SKILL.md AI reference to stdout");
     Console.WriteLine("  --api            Print the reactor.api.txt signatures index to stdout");
-    Console.WriteLine("  --regen-api      Regenerate both API indexes from the built Reactor.dll and Reactor.Advanced.dll");
+    Console.WriteLine("  --regen-api      Regenerate both API indexes from the built Microsoft.UI.Reactor.dll and Microsoft.UI.Reactor.Advanced.dll");
     Console.WriteLine("  --create <name>  Scaffold a new Reactor project");
     Console.WriteLine();
     Console.WriteLine("Commands:");
@@ -137,7 +137,7 @@ void ShowHelp()
     Console.WriteLine("  loc validate     Check ICU syntax and parameter consistency");
     Console.WriteLine("  loc status       Show translation coverage per locale");
     Console.WriteLine("  loc prune        Find unused localization keys");
-    Console.WriteLine("  devtools         Launch project with --devtools run and supervise reloads");
+    Console.WriteLine("  devtools         Removed: prints the winapp equivalent (`winapp run . --devtools on`) and exits 1");
     Console.WriteLine("  check [path]     Build and emit one-line diagnostics with skill-file pointers");
     Console.WriteLine("  pack-local       Pack the in-source framework to <repo>/local-nupkgs/ as 0.0.0-local");
     Console.WriteLine("  clean-local      Remove local packages, NuGet cache entries, and templates");
@@ -238,6 +238,16 @@ int CreateProject(string name)
         return 1;
     }
 
+    switch (Microsoft.UI.Reactor.Cli.ProjectNameRules.Check(name))
+    {
+        case Microsoft.UI.Reactor.Cli.ProjectNameRules.Collision.AssemblyName:
+            Console.Error.WriteLine($"Error: Project name '{name}' collides with a Reactor assembly name. Assembly names are case-insensitive, so the app would load in place of Reactor's assembly and crash at startup. Choose a different name, for example '{name}App'.");
+            return 1;
+        case Microsoft.UI.Reactor.Cli.ProjectNameRules.Collision.SolutionProject:
+            Console.Error.WriteLine($"Error: Project name '{name}' matches the Reactor project in the generated solution, and a solution can't hold two projects with the same name. Choose a different name, for example '{name}App'.");
+            return 1;
+    }
+
     var dir = Path.Combine(Directory.GetCurrentDirectory(), name);
 
     if (Directory.Exists(dir))
@@ -275,10 +285,9 @@ int CreateProject(string name)
     Console.WriteLine($"    dotnet build {name}.sln");
     Console.WriteLine($"    dotnet run");
     Console.WriteLine();
-    Console.WriteLine("To develop with an AI agent (MCP) and a VS Code preview panel:");
-    Console.WriteLine($"    mur devtools                 # prints MCP_ENDPOINT to stdout");
-    Console.WriteLine($"    mur devtools --mcp-port 9000 # pin the port across reloads");
-    Console.WriteLine($"    mur devtools --print-config  # emit MCP config for Claude Code / VS Code / Copilot");
+    Console.WriteLine("To inspect the running app (component tree, C# call sites, state, live edits)");
+    Console.WriteLine("with the WinUI DevTools in the winapp CLI; AI agents use the winui-devtools skill:");
+    Console.WriteLine($"    winapp run . --devtools on");
 
     return 0;
 }
@@ -396,7 +405,7 @@ string GenerateSln(string name, string appGuid, string patchGuid)
         "MinimumVisualStudioVersion = 10.0.40219.1",
         $"Project(\"{csharpGuid}\") = \"{name}\", \"{name}.csproj\", \"{ag}\"",
         "EndProject",
-        $"Project(\"{csharpGuid}\") = \"Reactor\", \"..\\src\\Reactor\\Reactor.csproj\", \"{pg}\"",
+        $"Project(\"{csharpGuid}\") = \"{Microsoft.UI.Reactor.Cli.ProjectNameRules.GeneratedSolutionReactorProject}\", \"..\\src\\Reactor\\Reactor.csproj\", \"{pg}\"",
         "EndProject",
         "Global",
         // x64 is listed first so `dotnet build` with no -p:Platform picks x64,

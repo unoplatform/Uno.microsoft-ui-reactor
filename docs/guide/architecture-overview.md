@@ -1,4 +1,9 @@
 
+# Architecture Overview
+
+This page maps Reactor's runtime end-to-end so the rest of the
+Under-the-hood track has a shared diagram to point at.
+
 Microsoft.UI.Reactor (Reactor) is a declarative shell over WinUI. You write a `Component` whose
 `Render()` method returns an immutable tree of element records — value
 types that describe what you want on screen, not the WinUI controls that
@@ -14,14 +19,10 @@ reading this page as "Reactor wraps XAML" — the element tree is not a
 shadow XAML graph, it is a new authoring surface that happens to
 materialize WinUI.
 
-# Architecture Overview
-
-This page maps Reactor's runtime end-to-end so the rest of the
-Under-the-hood track has a shared diagram to point at. Read it once,
-then jump to the section you care about: [Reactivity
-Model](reactivity-model.md), [Reconciliation](reconciliation.md),
-[Hooks Internals](hooks-internals.md), or
-[Effects Scheduling](effects-scheduling.md).
+Read it once, then jump to the section you care about: [Reactivity
+Model](reactivity-model.md), [Reconciliation](reconciliation.md), [Hooks
+Internals](hooks-internals.md), or [Effects
+Scheduling](effects-scheduling.md).
 
 ## The render loop
 
@@ -68,7 +69,14 @@ public abstract class Component
     /// <summary>
     /// Controls whether this propless component should re-render when its parent re-renders.
     /// Default: false — propless components only re-render from their own state changes or context changes.
-    /// Override and return true to always re-render when the parent re-renders.
+    /// Override and return true to re-render whenever the parent re-renders and creates this
+    /// component's element again; an element instance the parent hands back unchanged (cached,
+    /// or a pass the parent itself skipped) re-renders it only when a context it reads changed,
+    /// whatever this returns.
+    /// Overriding it is rarely needed: context reads through UseContext are already tracked, and other data
+    /// the component shows belongs in state, a context or an observable. A
+    /// <see cref="Component{TProps}"/> never calls this overload; it uses
+    /// <c>ShouldUpdate(oldProps, newProps)</c>.
     /// </summary>
     protected internal virtual bool ShouldUpdate() => false;
 ```
@@ -126,6 +134,9 @@ sees one shape per concept.
 ```csharp
 public UIElement GetElement(ElementFactoryGetArgs args)
 {
+    // An ItemsView accepts no other root.
+    if (_stopped) return new ItemContainer();
+
     // Resolve the realized data → (key, dataIndex). Three paths:
     //   1. Spec 042: args.Data is ReactorRow — read both off the row.
     //   2. Legacy: args.Data is int — index directly, synthetic key.
@@ -229,6 +240,7 @@ public UIElement GetElement(ElementFactoryGetArgs args)
         if (control is FrameworkElement realizedElement)
             Reconciler.GetOrCreateReactorState(realizedElement).RealizationTheme = realizationTheme.Theme;
         _keyByControl[control] = key;
+        _controlByKey[key] = control;
         _lastElementByControl[control] = element;
         if (_keyByControl.Count > _maxRealized) _maxRealized = _keyByControl.Count;
 
@@ -265,9 +277,22 @@ public UIElement? Reconcile(
     UIElement? existingControl,
     Action requestRerender)
 {
+    // Component effects run once the outermost entry has applied the whole tree.
+    bool outermost = _entryDepth == 0 && _effectHold == 0;
+    var control = ReconcilePass(oldElement, newElement, existingControl, requestRerender);
+    if (outermost) RunQueuedEffects();
+    return control;
+}
+
+private UIElement? ReconcilePass(
+    Element? oldElement,
+    Element? newElement,
+    UIElement? existingControl,
+    Action requestRerender)
+{
     // A top-level pass is an outermost Reactor frame for render-error propagation
     // (issue #1291); see EnterFrame. Nested passes and mounts just count.
-    using var entryFrame = EnterFrame();
+    using var entryFrame = EnterFrame(Diagnostics.ReactorPerfTrace.ReconcileEntries.Reconcile, newElement);
     // Declared before the reconcile work so it is disposed after it: validation changes raised by mount,
     // update, or unmount are announced only once the whole pass has finished.
     using var validationScope = Controls.Validation.ValidationRenderScope.BeginReconcile();
@@ -325,18 +350,15 @@ public UIElement? Reconcile(
         _hotReloadRetryActive = HotReloadRetryPending;
         HotReloadRetryPending = false;
         _ambientRequestedTheme = theme;
-
-        // Build the dirty-ancestor path. For every component node
-        // whose SelfTriggered is true, walk up the realized visual
-        // tree and add each ancestor control. Consumed by Update's
-        // shallow-equality short-circuit so the walk can reach the
-        // self-triggered descendant even when its ancestor element
-        // records are structurally unchanged.
-        PopulateDirtyAncestorPath();
     }
     try {
     try
     {
+        // The controls from each component that asked for a render up to the root. The skip
+        // checks let the pass through them, even when their elements are unchanged. Inside the
+        // try: it can run a custom handler's child accessors.
+        if (_debugReconcileDepth == 1)
+            PopulateDirtyAncestorPath(existingControl);
         UIElement? result;
         if (newElement is null or EmptyElement)
         {
@@ -367,8 +389,14 @@ The reconciler is split across partial files: `Reconciler.Mount.cs`
 and `Reconciler.Update.cs` hold the dispatch logic plus the
 composition-primitive handlers, registered descriptors/handlers hold
 per-control mount/update logic, and [`ChildReconciler.cs`](reconciliation.md)
-holds the keyed-vs-positional child diff. There is one reconciler instance per host; component
-recursion shares the dispatch.
+holds the keyed-vs-positional child diff. The remaining reconciler concerns
+each have their own `Reconciler.<Topic>.cs` partial (`Modifiers`, `Unmount`,
+`Keyframes`, `Transitions`, `ReactorState`, …), while `Reconciler.cs` keeps the
+orchestration. Helpers that need none of the reconciler's private state
+(`ThemeBindingApplier`, `AccessibilityApplier`, `ModifierEvents`,
+`ReferenceEdgeWiring`, `GestureDispatch`, `DragDropDispatch`,
+`InteractionStateApplier`) are separate `internal static` classes. There is
+one reconciler instance per host; component recursion shares the dispatch.
 
 ## Hooks — slot table per RenderContext
 
@@ -408,8 +436,8 @@ synchronous handler that calls three setters produces one re-render.
 
 ### Tracing a render end-to-end
 
-When you need to know what happened on a single frame, enable the
-reconcile overlay from the [dev menu](dev-tooling.md) and watch the ETW
+When you need to know what happened on a single frame, turn on the
+[reconcile-highlight overlay](devtools.md#in-app-dev-menu) and watch the ETW
 `ReactorEventSource` provider. The keywords are split so you can subscribe
 to `State`, `Render`, `Reconcile`, and `Effect` independently — each
 roughly corresponds to one box on the diagram above. The
@@ -435,7 +463,14 @@ public abstract class Component
     /// <summary>
     /// Controls whether this propless component should re-render when its parent re-renders.
     /// Default: false — propless components only re-render from their own state changes or context changes.
-    /// Override and return true to always re-render when the parent re-renders.
+    /// Override and return true to re-render whenever the parent re-renders and creates this
+    /// component's element again; an element instance the parent hands back unchanged (cached,
+    /// or a pass the parent itself skipped) re-renders it only when a context it reads changed,
+    /// whatever this returns.
+    /// Overriding it is rarely needed: context reads through UseContext are already tracked, and other data
+    /// the component shows belongs in state, a context or an observable. A
+    /// <see cref="Component{TProps}"/> never calls this overload; it uses
+    /// <c>ShouldUpdate(oldProps, newProps)</c>.
     /// </summary>
     protected internal virtual bool ShouldUpdate() => false;
 ```
@@ -492,8 +527,11 @@ or diagnostics.
 
 **`Reconciler.cs` is partial on purpose.** Don't grep for a Mount
 implementation in `Reconciler.cs` itself — the dispatch lives there,
-the handlers live in `Reconciler.Mount.cs`. Same for Update / gestures
-/ drag-drop.
+the handlers live in `Reconciler.Mount.cs`. Same for Update, and for
+modifiers, unmount and animations, which each have their own
+`Reconciler.<Topic>.cs`. Events, gestures, drag-drop and interaction states
+live in `ModifierEvents.cs`, `GestureDispatch.cs`, `DragDropDispatch.cs` and
+`InteractionStateApplier.cs`.
 
 **The element pool is opt-in by type.** If a custom control needs
 pooling, the type must be in `ElementPool.PoolableTypes` and survive a
@@ -505,7 +543,7 @@ the current set.
 
 ## Next Steps
 
-- **[Reactor vs XAML](reactor-vs-xaml.md)** — Same diagram, but mapped onto the XAML concepts you already know.
+- **[Coming from XAML](xaml-developers.md)** — The XAML concepts you already know, mapped onto Reactor.
 - **[Reactivity Model](reactivity-model.md)** — Zooms into the state-setter → re-render arrow.
 - **[Reconciliation](reconciliation.md)** — Zooms into the diff box.
 - **[Hooks Internals](hooks-internals.md)** — Zooms into the slot table.

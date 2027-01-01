@@ -85,7 +85,7 @@ internal sealed class ReactorListState
     /// <c>CollectionChanged</c>, which is what drives incremental container
     /// add / remove / move animations.
     /// </summary>
-    public ObservableCollection<ReactorRow> Source { get; } = new();
+    public ReactorRowCollection Source { get; }
 
     /// <summary>
     /// Key → row lookup. Rebuilt incrementally during each diff so the
@@ -106,8 +106,14 @@ internal sealed class ReactorListState
     /// </summary>
     internal Dictionary<string, ReactorRow> Scratch { get; } = new(StringComparer.Ordinal);
 
+    // Set only after the LazyStack lifecycle seeds/diffs VirtualList's immutable
+    // index range with its built-in selector. Never inferred from custom keys.
+    internal bool HasDefaultPositionalKeys { get; set; }
+
     /// <summary>
-    /// Set whenever <see cref="Source"/> changes structurally; cleared by the reconciler's
+    /// Set whenever <see cref="Source"/> changes structurally; read only by the ListView /
+    /// GridView path (the ItemsRepeater factory reads <see cref="PinnedIndicesMayBeStale"/>).
+    /// Cleared by the reconciler's
     /// realized-container pass, which then checks the containers after the next layout pass
     /// that lays the list out (<see cref="PostLayoutSweep"/>): that pass can park a container
     /// offscreen without raising its recycle <c>ContainerContentChanging</c>.
@@ -129,7 +135,46 @@ internal sealed class ReactorListState
     /// </summary>
     internal Microsoft.UI.Xaml.RoutedEventHandler? LoadedWatch { get; set; }
 
-    public ReactorListState() => Source.CollectionChanged += (_, _) => StructureChanged = true;
+    /// <summary>
+    /// Set by a <c>Move</c>, <c>Remove</c> or <c>Reset</c> on <see cref="Source"/>; read only by
+    /// the <c>ItemsRepeater</c> factory (<see cref="StructureChanged"/> is the ListView/GridView
+    /// counterpart, and also covers <c>Add</c> / <c>Replace</c>). An <c>ItemsRepeater</c> doesn't
+    /// update its element indices for a <c>Move</c> at all, and keeps a focused element that is
+    /// already in its pinned pool at its old index across a <c>Remove</c> or <c>Reset</c>
+    /// (spec 042 §4 "ItemsRepeater specifics", microsoft/microsoft-ui-xaml#12659). Cleared by the factory when it
+    /// schedules its post-layout check of the focused container.
+    /// </summary>
+    internal bool PinnedIndicesMayBeStale { get; set; }
+
+    /// <summary>
+    /// Lets <see cref="KeyedListDiff"/> apply a reorder that would take many <c>Move</c>s as one
+    /// <c>Reset</c> that keeps every surviving <see cref="ReactorRow"/> (issue #1919). Set by the
+    /// <c>ItemsRepeater</c> hosts, which re-place their realized rows after a <c>Reset</c>. Left
+    /// off for <c>ListView</c> / <c>GridView</c> / <c>ItemsView</c>, whose selection, focus and
+    /// scroll anchoring a <c>Reset</c> would drop.
+    /// </summary>
+    internal bool ReorderWithReset { get; set; }
+
+    /// <summary>
+    /// Set while the keyed diff of a <c>ListView</c> / <c>GridView</c> with a selection runs and
+    /// puts that selection back on its rows (<see cref="KeyedListSelection"/>, issue #1955). The
+    /// controls' <c>SelectionChanged</c> handlers drop the events raised meanwhile; the diff's
+    /// caller reports the real change afterwards.
+    /// </summary>
+    internal bool KeepingSelection { get; set; }
+
+    public ReactorListState()
+    {
+        Source = new ReactorRowCollection();
+        Source.CollectionChanged += (_, e) =>
+        {
+            StructureChanged = true;
+            HasDefaultPositionalKeys = false;
+            if (e.Action is not (global::System.Collections.Specialized.NotifyCollectionChangedAction.Add
+                or global::System.Collections.Specialized.NotifyCollectionChangedAction.Replace))
+                PinnedIndicesMayBeStale = true;
+        };
+    }
 
     /// <summary>
     /// Reset the state to a fresh set of (index, key) pairs. Used during
@@ -143,23 +188,24 @@ internal sealed class ReactorListState
     /// </param>
     public void Reset(IEnumerable<(int Index, string Key)> rows)
     {
-        Source.Clear();
         ByKey.Clear();
         LastKeys.Clear();
 
-        int i = 0;
+        var built = new List<ReactorRow>(rows.TryGetNonEnumeratedCount(out var count) ? count : 0);
         foreach (var (_, key) in rows)
         {
-            var row = new ReactorRow { Index = i, Key = key };
-            Source.Add(row);
+            var row = new ReactorRow { Index = built.Count, Key = key };
+            built.Add(row);
             // Preserve the first-occurrence row when the caller passes
             // duplicate keys; the diff's bailout path handles that case
             // by rebuilding state via this method, so we must remain
             // tolerant. ByKey then points at the canonical (first) row.
-            if (!ByKey.ContainsKey(key))
-                ByKey.Add(key, row);
+            ByKey.TryAdd(key, row);
             LastKeys.Add(key);
-            i++;
         }
+
+        // One Reset rather than a Clear plus one Add per row: each event crosses into WinRT and
+        // is handled synchronously by the bound control (issue #1919).
+        Source.ReplaceAll(global::System.Runtime.InteropServices.CollectionsMarshal.AsSpan(built));
     }
 }

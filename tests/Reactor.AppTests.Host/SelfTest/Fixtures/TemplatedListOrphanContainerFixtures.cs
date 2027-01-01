@@ -37,7 +37,8 @@ internal static class TemplatedListOrphanContainerFixtures
     private static int s_instances;
     private static Action<Func<List<RowProps>, List<RowProps>>>? s_update;
     private static Action<bool>? s_setVisible;
-    private static Action<bool>? s_setReordered;
+    private static Action<bool>? s_setReinserted;
+    private static Action? s_reinsertList;
     private static Action<bool>? s_setPresent;
     private static Action<int>? s_selectTab;
     // Armed by a fixture: what the next cleanup of a row view in a parked container does —
@@ -46,6 +47,14 @@ internal static class TemplatedListOrphanContainerFixtures
     // Rows also render a RegisteredProbe (its host registers the type) when set.
     private static bool s_withRegisteredProbe;
     private static ParkedCleanup s_parkedCleanup;
+    // Sweeps run when s_parkedCleanup was armed. WinUI sometimes recycles the moved row's container
+    // instead of parking it, during the list edit and with the container already offscreen. That is
+    // the ordinary unmount path, so the armed cleanup waits for a sweep.
+    private static int s_armedAtSweep;
+
+    private static bool InParkedContainer(DependencyObject? control) =>
+        Reconciler.ParkedContainerSweepCount != s_armedAtSweep && ContainerOf(control) is { ActualOffset.X: <= -10000 };
+
     private static Window? s_nestedWindow;
     private static ReactorHost? s_nestedHost;
     private const string ParkedCleanupMessage = "orphan-row parked cleanup boom";
@@ -62,7 +71,7 @@ internal static class TemplatedListOrphanContainerFixtures
             // Before the effect below, so a throw that stopped the cleanups would skip its own.
             UseEffect(() => () =>
             {
-                if (s_parkedCleanup is not (ParkedCleanup.Throw or ParkedCleanup.NestedDeclined) || ContainerOf(root.Current) is not { ActualOffset.X: <= -10000 })
+                if (s_parkedCleanup is not (ParkedCleanup.Throw or ParkedCleanup.NestedDeclined) || !InParkedContainer(root.Current))
                     return;
                 var mode = s_parkedCleanup;
                 s_parkedCleanup = ParkedCleanup.None;
@@ -92,19 +101,19 @@ internal static class TemplatedListOrphanContainerFixtures
         {
             var (items, update) = UseReducer(Enumerable.Range(0, Props).Select(i => new RowProps($"c{i}")).ToList());
             var (visible, setVisible) = UseState(true);
-            var (reordered, setReordered) = UseState(false);
+            var (reinserted, setReinserted) = UseState(false);
             var (present, setPresent) = UseState(true);
             s_update = update;
             s_setVisible = setVisible;
-            s_setReordered = setReordered;
+            s_setReinserted = setReinserted;
             s_setPresent = setPresent;
+            // Effects run once the render is applied, before WinUI lays the window out.
+            UseEffect(() => { if (reinserted) s_reinsertList?.Invoke(); }, reinserted);
             if (!present) return TextBlock("orphan-gone");
-            // Keyed, so reordering moves the list's Border within the stack: WinUI removes it from
-            // the tree and inserts it again.
-            var list = Border(ListView<RowProps>(items, x => x.Key, (x, _) => Component<Row, RowProps>(x)))
-                .Height(300).IsVisible(visible).WithKey("list");
-            var spacer = TextBlock("orphan-spacer").WithKey("spacer");
-            return reordered ? VStack(list, spacer) : VStack(spacer, list);
+            return VStack(
+                TextBlock("orphan-spacer"),
+                Border(ListView<RowProps>(items, x => x.Key, (x, _) => Component<Row, RowProps>(x)))
+                    .Height(300).IsVisible(visible));
         }
     }
 
@@ -128,13 +137,17 @@ internal static class TemplatedListOrphanContainerFixtures
     // control sits in a parked container: teardown outside the component cleanups.
     private sealed record TeardownProbe : Element;
 
+    private static readonly HashSet<object> s_tornDownProbes = new(ReferenceEqualityComparer.Instance);
+    private static int s_probesTornDownAgain;
+
     private sealed class TeardownProbeHandler() : DescriptorHandler<TeardownProbe, TextBlock>(ProbeDescriptor)
     {
         private static readonly ControlDescriptor<TeardownProbe, TextBlock> ProbeDescriptor =
             new ControlDescriptor<TeardownProbe, TextBlock>()
                 .WithUnmount(static (in UnmountContext _, TextBlock probe) =>
                 {
-                    if (s_parkedCleanup != ParkedCleanup.DescriptorThrows || ContainerOf(probe) is not { ActualOffset.X: <= -10000 })
+                    if (!s_tornDownProbes.Add(probe)) s_probesTornDownAgain++;
+                    if (s_parkedCleanup != ParkedCleanup.DescriptorThrows || !InParkedContainer(probe))
                         return;
                     s_parkedCleanup = ParkedCleanup.None;
                     throw new InvalidOperationException(ParkedCleanupMessage);
@@ -152,7 +165,7 @@ internal static class TemplatedListOrphanContainerFixtures
             static (_, _, _, control, _) => control,
             static (r, probe) =>
             {
-                if (s_parkedCleanup == ParkedCleanup.RegisteredThrows && ContainerOf(probe) is { ActualOffset.X: <= -10000 })
+                if (s_parkedCleanup == ParkedCleanup.RegisteredThrows && InParkedContainer(probe))
                 {
                     s_parkedCleanup = ParkedCleanup.None;
                     throw new InvalidOperationException(ParkedCleanupMessage);
@@ -188,7 +201,7 @@ internal static class TemplatedListOrphanContainerFixtures
 
         public V1UnmountDisposition Unmount(UnmountContext ctx, DecoratorProbe? element, UIElement control)
         {
-            if (s_parkedCleanup == ParkedCleanup.DecoratorThrows && ContainerOf(control) is { ActualOffset.X: <= -10000 })
+            if (s_parkedCleanup == ParkedCleanup.DecoratorThrows && InParkedContainer(control))
             {
                 s_parkedCleanup = ParkedCleanup.None;
                 throw new InvalidOperationException(ParkedCleanupMessage);
@@ -512,6 +525,9 @@ internal static class TemplatedListOrphanContainerFixtures
         s_parkedCleanup = ParkedCleanup.None;
         s_withRegisteredProbe = false;
         s_probeChildren.Clear();
+        s_tornDownProbes.Clear();
+        s_probesTornDownAgain = 0;
+        s_reinsertList = null;
     }
 
     private static ListViewItem? ContainerOf(DependencyObject? node)
@@ -618,9 +634,9 @@ internal static class TemplatedListOrphanContainerFixtures
     /// <paramref name="collapseWithLastSwap"/> collapses the list in the render of the last swap
     /// and shows it again afterwards: WinUI lays the panel out (and parks the container) only once
     /// the list is shown, so a sweep spent on an earlier layout pass of the window would miss it.
-    /// <paramref name="reinsertWithLastSwap"/> moves the list within its parent in the render of the
-    /// last swap: WinUI removes and inserts it again, and lays it out before raising its
-    /// <c>Loaded</c>, so a sweep must not take "not loaded" for "not laid out".
+    /// <paramref name="reinsertWithLastSwap"/> takes the list out of its panel and puts it back in the
+    /// render of the last swap, as app code can (Reactor moves a child in place): WinUI lays the list
+    /// out before raising its <c>Loaded</c>, so a sweep must not take "not loaded" for "not laid out".
     /// <paramref name="inUnselectedTab"/> hosts the list in a TabView tab and switches to the other
     /// tab in the render of the last swap: the list leaves the tree unlaid out, and WinUI parks the
     /// container when its tab is selected again.
@@ -693,6 +709,22 @@ internal static class TemplatedListOrphanContainerFixtures
             H.Check($"{name}_Mounted", lv is not null && s_live.Count > 0);
             if (lv is null) return;
 
+            int laidOutBeforeLoaded = 0;
+            if (reinsertWithLastSwap)
+            {
+                s_reinsertList = () =>
+                {
+                    var border = (Border)VisualTreeHelper.GetParent(lv);
+                    var siblings = ((Panel)VisualTreeHelper.GetParent(border)).Children;
+                    int index = siblings.IndexOf(border);
+                    siblings.RemoveAt(index);
+                    siblings.Insert(index, border);
+                    EventHandler<object> onLayout = (_, _) => { if (!lv.IsLoaded) laidOutBeforeLoaded++; };
+                    lv.LayoutUpdated += onLayout;
+                    lv.Loaded += (_, _) => lv.LayoutUpdated -= onLayout;
+                };
+            }
+
             for (int i = 0; i < swaps.Length; i++)
             {
                 var (a, b) = swaps[i];
@@ -703,8 +735,9 @@ internal static class TemplatedListOrphanContainerFixtures
                     return copy;
                 });
                 if (collapseWithLastSwap && i == swaps.Length - 1) s_setVisible!(false);
-                if (reinsertWithLastSwap && i == swaps.Length - 1) s_setReordered!(true);
+                if (reinsertWithLastSwap && i == swaps.Length - 1) s_setReinserted!(true);
                 if (inUnselectedTab && i == swaps.Length - 1) s_selectTab!(0);
+                if (i == swaps.Length - 1) s_armedAtSweep = Reconciler.ParkedContainerSweepCount;
                 if (throwingParkedCleanup && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.Throw;
                 if (nestedDeclinedParkedCleanup && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.NestedDeclined;
                 if (throwingDescriptorTeardown && i == swaps.Length - 1) s_parkedCleanup = ParkedCleanup.DescriptorThrows;
@@ -722,6 +755,10 @@ internal static class TemplatedListOrphanContainerFixtures
                 s_selectTab!(1);
                 await Harness.Render(300);
             }
+
+            if (reinsertWithLastSwap)
+                H.Check($"{name}_LaidOutBeforeLoaded", laidOutBeforeLoaded > 0 && lv.IsLoaded,
+                    $"passes={laidOutBeforeLoaded} loaded={lv.IsLoaded}");
 
             // Positive control: WinUI parked a container still showing the moved row, or the
             // checks below pass whether or not the parked view is unmounted.
@@ -819,6 +856,12 @@ internal static class TemplatedListOrphanContainerFixtures
             H.Check($"{name}_MovedRowResponds", shown?.Text.EndsWith(" local 1", StringComparison.Ordinal) == true,
                 shown?.Text ?? "(moved row not shown)");
 
+            // Removing the list unmounts the rows it still holds, and not the parked ones a second time.
+            host.Mount(static _ => TextBlock("orphan-gone"));
+            await Harness.Render();
+            H.Check($"{name}_RowsUnmountWithTheList", s_live.Count == 0 && s_probesTornDownAgain == 0,
+                $"live={s_live.Count} tornDownAgain={s_probesTornDownAgain}");
+
             host.Dispose();
             Reset();
         }
@@ -863,6 +906,7 @@ internal static class TemplatedListOrphanContainerFixtures
             s_setPresent!(false);
             await Harness.Render(300);
             H.Check("UnmountCollapsed_ListUnmounted", FindList(H) is null);
+            H.Check("UnmountCollapsed_RowsUnmounted", s_live.Count == 0, $"live={s_live.Count}");
             H.Check("UnmountCollapsed_SweepDropped", list is { ShownWatch: null, PostLayoutSweep: null, LoadedWatch: null });
             host.Dispose();
             Reset();

@@ -14,18 +14,20 @@ tier: solid
 
 # Performance
 
-A Microsoft.UI.Reactor (Reactor) app emits a structured account of its own work — one event at
-the start and end of every reconcile pass, every component render,
-every effect flush, every state write, every WinUI routed-event hop —
-through one managed `EventSource` named `Microsoft-UI-Reactor`. You
-attach a profiler, mask in the keywords you care about, run the
-scenario, and read the resulting span hierarchy. This page walks the
-top-down workflow: how to take a trace with `dotnet-trace` or PerfView,
-what each span means, how to find the outlier, and how to reproduce a
-benchmark from `tests/perf_bench/` so a regression has a number behind
-it. The deep "how does the pipeline emit these events" story lives in
-[Perf Instrumentation](perf-instrumentation.md) — read that next if
-you're adding a new event id, not before you take your first trace.
+A top-down performance workflow: take a trace with `dotnet-trace` or
+PerfView, learn what each span means, find the outlier, and reproduce a
+benchmark so a regression has a number behind it.
+
+A Microsoft.UI.Reactor (Reactor) app emits a structured account of its own
+work — one event at the start and end of every reconcile pass, every
+component render, every effect flush, every state write, every WinUI
+routed-event hop — through one managed `EventSource` named
+`Microsoft-UI-Reactor`. You attach a profiler, mask in the keywords you care
+about, run the scenario, and read the resulting span hierarchy. Benchmarks
+live in `tests/perf_bench/`. The deep "how does the pipeline emit these
+events" story lives in [Perf Instrumentation](perf-instrumentation.md) —
+read that next if you're adding a new event id, not before you take your
+first trace.
 
 ## Reference
 
@@ -34,7 +36,7 @@ you're adding a new event id, not before you take your first trace.
 | `dotnet-trace` | EventPipe | `.nettrace` opened in speedscope.app or VS Profiler | Reactor-only timing on any OS, AOT-friendly |
 | PerfView / xperf | Classic ETW | `.etl` opened in PerfView's Events view or WPA | Frame stutter that may be Reactor *or* WinUI native |
 | `tests/perf_bench/PerfBench.*` | In-process `BenchTracker` | `*.report.txt` next to the exe | Reproducing a regression with FPS / update-ms / GC numbers |
-| Reconcile-highlight overlay | Dev menu | Flashing rectangle per re-render | Finding which component re-rendered without taking a trace |
+| Reconcile-highlight overlay | `ReactorFeatureFlags.HighlightReconcileChanges` | Flashing rectangle per re-render | Finding which component re-rendered without taking a trace |
 
 The reconcile-highlight overlay is documented in
 [Dev Tooling](dev-tooling.md); reach for it first when "something
@@ -46,7 +48,7 @@ per span and a complete hierarchy you can sort.
 
 The Reactor provider's events split across fifteen keywords. A consumer
 masks in only the ones it wants, so a "just reconcile" trace doesn't
-pay for state writes, MCP traffic, or trampoline dispatches:
+pay for state writes or trampoline dispatches:
 
 ```csharp snippet="source:src/Reactor/Core/Diagnostics/ReactorEventSource.cs#etw-keywords"
 ```
@@ -54,7 +56,8 @@ pay for state writes, MCP traffic, or trampoline dispatches:
 The seven that cover the render loop: `Reconcile` covers reconcile-pass
 boundaries and the child-list diff, `Render` covers per-component render
 timing and the effect-flush boundary, `State` covers `UseState` writes,
-`Mcp` covers [devtools](dev-tooling.md) tool dispatch, `Lifecycle` covers
+`Mcp` is reserved (its events are no longer emitted since the in-app MCP
+server was removed), `Lifecycle` covers
 mount and unmount, `Errors` is severity-Error events, and `EventDispatch`
 covers the trampoline that fans WinUI routed events out to your Reactor
 callbacks. The rest (`Hosting` through `HotReload`, and `RenderDetail` for
@@ -163,7 +166,7 @@ The `EventDispatch` keyword covers the per-event trampoline that lets
 Reactor swap your handler closure between renders without
 detaching from the WinUI event:
 
-```csharp snippet="source:src/Reactor/Core/Reconciler.cs#event-trampoline"
+```csharp snippet="source:src/Reactor/Core/ModifierEvents.cs#event-trampoline"
 ```
 
 The pattern matters for performance because the trampoline is bound

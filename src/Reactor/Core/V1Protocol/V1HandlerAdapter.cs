@@ -19,10 +19,52 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
 {
     private readonly IElementHandler<TElement, TControl> _handler;
 
+    // Whether the strategy's children can sit where the engine's child walk doesn't look. A panel
+    // strategy also depends on the control (see HidesStrategyChildren).
+    private readonly bool _strategyHidesChildren;
+    // The strategy has a slot with no GetCurrentChild, so only the engine's walk can find its child.
+    private readonly bool _hasWriteOnlySlot;
+    // The handler, when its property entries own child elements.
+    private readonly Descriptor.IDescriptorBackedHandler? _childEntries;
+    private readonly Action<UIElement, Action<UIElement>>? _visitSlots;
+
     public V1HandlerAdapter(IElementHandler<TElement, TControl> handler)
     {
         _handler = handler;
+        _strategyHidesChildren = handler.ChildrenForUnmount switch
+        {
+            SingleContent<TElement, TControl> or NamedSlots<TElement, TControl> => !Reconciler.ChildWalkReachesContent(typeof(TControl)),
+            Panel<TElement, TControl> => !IsKnownPanel(typeof(TControl)),
+            ItemsHost<TElement, TControl> => true,
+            IItemsBinderStrategy binder => binder.MountsItems,
+            _ => false,
+        };
+        _hasWriteOnlySlot = handler.ChildrenForUnmount switch
+        {
+            SingleContent<TElement, TControl> single => single.GetCurrentChild is null,
+            NamedSlots<TElement, TControl> ns => ns.Slots.Any(static slot => slot.GetCurrentChild is null),
+            _ => false,
+        };
+        _childEntries = handler is Descriptor.IDescriptorBackedHandler { HasChildEntries: true } entries ? entries : null;
+        if (_strategyHidesChildren || _childEntries is not null) _visitSlots = VisitSlotChildren;
+
+        // The panels Reactor describes itself fill their own Children. Another library's can fill an
+        // inner panel's instead.
+        static bool IsKnownPanel(Type type)
+            => typeof(Microsoft.UI.Xaml.Controls.Panel).IsAssignableFrom(type)
+                && (type.Assembly == typeof(Microsoft.UI.Xaml.Controls.Panel).Assembly || type.Assembly == typeof(Reconciler).Assembly);
     }
+
+    private bool HidesStrategyChildren(UIElement control)
+        => _strategyHidesChildren
+            && !(control is Microsoft.UI.Xaml.Controls.Panel host && control is TControl typed
+                && _handler.ChildrenForUnmount is Panel<TElement, TControl> panel
+                && ReferenceEquals(panel.GetCollection(typed), host.Children));
+
+    internal bool IsBackedByDescriptor<TDescriptorControl>(Descriptor.ControlDescriptor<TElement, TDescriptorControl> descriptor)
+        where TDescriptorControl : FrameworkElement, new()
+        => _handler is Descriptor.DescriptorHandler<TElement, TDescriptorControl> handler
+            && ReferenceEquals(handler.Descriptor, descriptor);
 
     public bool HasUnmount => true; // the default-body call is cheap; no point branching.
 
@@ -87,6 +129,61 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         }
     }
 
+    // Tells the reconciler about children only this handler can find, once the element declares one.
+    // The generic unmount walk can't find them either, and unmount reaches this handler only through
+    // the control's tag, so the control is tagged as well.
+    private void NoteSlotChildren(Reconciler reconciler, TElement element, UIElement control)
+    {
+        if (_visitSlots is null || control is not FrameworkElement fe) return;
+        if (!(HidesStrategyChildren(control) && DeclaresReadableChild(element))
+            && _childEntries?.HidesEntryChild(control, element) != true) return;
+        if (!Reconciler.TryGetReactorState(fe, out _)) Reconciler.SetElementTag(fe, element);
+        reconciler.NoteSlotChildren(fe, _visitSlots);
+    }
+
+    // A slot with no GetCurrentChild can't be read back, so it is left to the engine's own walks.
+    private bool DeclaresReadableChild(TElement element)
+    {
+        switch (_handler.ChildrenForUnmount)
+        {
+            case SingleContent<TElement, TControl> single:
+                return single.GetCurrentChild is not null && single.GetChild(element) is not null;
+            case NamedSlots<TElement, TControl> ns:
+                for (int i = 0; i < ns.Slots.Count; i++)
+                    if (ns.Slots[i].GetCurrentChild is not null && ns.Slots[i].GetChild(element) is not null) return true;
+                return false;
+            case ItemsHost<TElement, TControl> host:
+                var items = host.GetItems(element);
+                if (items is string[]) return false;
+                for (int i = 0; i < items.Count; i++)
+                    if (items[i] is Element) return true;
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    // The children updating the element reconciles, minus a strategy's that the engine's walk visits.
+    private void VisitSlotChildren(UIElement control, Action<UIElement> visit)
+    {
+        if (HidesStrategyChildren(control))
+        {
+            switch (_handler.ChildrenForUnmount)
+            {
+                case ItemsHost<TElement, TControl>:
+                    ItemsHostReconciliation.VisitElements((FrameworkElement)control, visit);
+                    break;
+                case IItemsBinderStrategy binder:
+                    binder.VisitMountedItems((FrameworkElement)control, visit);
+                    break;
+                default:
+                    VisitLiveChildren(control, visit);
+                    break;
+            }
+        }
+        _childEntries?.VisitEntryChildren(control, visit);
+    }
+
     // <snippet:adapter-mount>
     public UIElement Mount(Element element, Action requestRerender, Reconciler reconciler)
     {
@@ -114,6 +211,7 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         // subscribe events that must wire after children-add. Default no-op
         // for handlers that don't override it.
         _handler.AfterChildrenMount(ctx, typedEl, control);
+        NoteSlotChildren(reconciler, typedEl, control);
 
         return control;
     }
@@ -153,6 +251,7 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         var strategy = _handler.Children;
         if (strategy is not null)
             DispatchChildrenUpdate(strategy, reconciler, requestRerender, typedOld, typedNew, typedControl);
+        NoteSlotChildren(reconciler, typedNew, control);
 
         // §13 Q12 — standard handlers never substitute the control on
         // update; identity is preserved across updates.
@@ -187,7 +286,20 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         // also return ContinueDefaultTraversal. Without this, CollectSelf would
         // early-return before the panel-child recursion and leak child Component
         // effect cleanups.
-        if (_handler.ChildrenForUnmount is Panel<TElement, TControl>)
+        //
+        // That recursion may or may not reach a panel inside the control, and it is the only thing
+        // that finds the child of a slot with no GetCurrentChild. Those strategies tear down what
+        // they can read and detach it, so the recursion covers the rest and nothing twice.
+        bool detaches = _hasWriteOnlySlot || (_handler.ChildrenForUnmount is Panel<TElement, TControl> && HidesStrategyChildren(control));
+        if (detaches)
+        {
+            if (hookFailure is null)
+                UnmountAndDetachChildren(reconciler, typedControl);
+            else
+                reconciler.SkippingIsolatedTornDown((adapter: this, reconciler, typedControl),
+                    static s => s.adapter.UnmountAndDetachChildren(s.reconciler, s.typedControl));
+        }
+        if (detaches || _handler.ChildrenForUnmount is Panel<TElement, TControl>)
         {
             hookFailure?.Throw();
             return V1UnmountDisposition.ContinueDefaultTraversal;
@@ -227,6 +339,29 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         return V1UnmountDisposition.CollectSelf;
     }
 
+    private void UnmountAndDetachChildren(Reconciler reconciler, TControl control)
+    {
+        switch (_handler.ChildrenForUnmount)
+        {
+            case Panel<TElement, TControl> panel:
+                var collection = panel.GetCollection(control);
+                // Copied, because a cleanup may change the collection.
+                foreach (var child in collection.ToArray())
+                    reconciler.UnmountChild(child);
+                collection.Clear();
+                return;
+            case NamedSlots<TElement, TControl> ns:
+                foreach (var (slot, child) in ns.Slots
+                    .Select(slot => (slot, child: slot.GetCurrentChild?.Invoke(control)))
+                    .Where(static s => s.child is not null))
+                {
+                    reconciler.UnmountChild(child!);
+                    slot.SetChild(control, null);
+                }
+                return;
+        }
+    }
+
     // ── Strategy dispatch ────────────────────────────────────────────
 
     private static void DispatchChildrenMount(
@@ -252,7 +387,10 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
             case SingleContent<TElement, TControl> single:
             {
                 var child = single.GetChild(element);
-                var mounted = child is null ? null : ctx.MountChild(child);
+                // No declared child: leave setter-supplied native content alone.
+                // Empty() is non-null and still clears the slot intentionally.
+                if (child is null) return;
+                var mounted = ctx.MountChild(child);
                 single.SetChild(control, mounted);
                 return;
             }
@@ -338,6 +476,7 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
                 // but discards descendant state.
                 var oldChild = single.GetChild(oldEl);
                 var newChild = single.GetChild(newEl);
+                if (oldChild is null && newChild is null) return;
                 if (single.GetCurrentChild is { } getCur)
                 {
                     var existing = getCur(control);
@@ -370,14 +509,27 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
                 var newChildren = newList as Element[] ?? global::System.Linq.Enumerable.ToArray(newList);
                 var oldChildren = oldList as Element[] ?? global::System.Linq.Enumerable.ToArray(oldList);
 
-                reconciler.ReconcilePanelChildrenInto(oldChildren, newChildren, collection, requestRerender, control);
+                bool keptInPlace = reconciler.ReconcilePanelChildrenInto(
+                    oldChildren, newChildren, collection, requestRerender, control, out var onlyVisited);
+
+                var attached = panel.PerChildAttached;
+                var afterAll = panel.PerChildAttachedAfterAll;
+                // A hook that reads only the child's attached hints has nothing to redo for a
+                // child that kept its control and its hints: rerun it for the rest only, without
+                // reading every child back from the panel. (After-all hooks need every pair.)
+                if (attached is not null && afterAll is null && panel.PerChildAttachedReadsAttachedOnly
+                    && keptInPlace
+                    && !reconciler.HasExitingControls
+                    && !reconciler.ForceFullRenderActive
+                    && (onlyVisited is not null && newChildren.Length == collection.Count
+                        ? ReapplyAttached(attached, control, collection, newChildren, onlyVisited, reconciler)
+                        : ApplyChangedAttached(attached, control, collection, oldChildren, newChildren, reconciler)))
+                    return;
 
                 // Re-apply per-child attached props by walking filtered-new
                 // children (null / EmptyElement skipped) in lockstep with the
                 // live collection — ChildReconciler leaves the collection in
                 // filtered-new order. Identical to the legacy Update* post-pass.
-                var attached = panel.PerChildAttached;
-                var afterAll = panel.PerChildAttachedAfterAll;
                 if (attached is not null || afterAll is not null)
                 {
                     var pairs = afterAll is null
@@ -440,6 +592,71 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         }
     }
 
+    /// <summary>
+    /// The Update post-pass for a <see cref="Panel{TElement,TControl}.PerChildAttachedReadsAttachedOnly"/>
+    /// hook after a pass that kept every control in place: each filtered child sits at its index
+    /// and carries the attached props its old element's hints produced, so only a child whose
+    /// hints changed, or whose update ran its own setters, is read back and rewritten. Returns
+    /// false, having run nothing, when the old and new children or the collection do not line up
+    /// one to one; the caller then walks every child.
+    /// </summary>
+    private static bool ApplyChangedAttached(
+        Action<TControl, UIElement, Element> attached, TControl control,
+        UIElementCollection collection, Element[] oldChildren, Element[] newChildren, Reconciler reconciler)
+    {
+        int kept = CountKept(newChildren);
+        if (kept != CountKept(oldChildren) || kept != collection.Count)
+            return false;
+
+        int oi = 0, live = 0;
+        for (int ni = 0; ni < newChildren.Length; ni++)
+        {
+            var newEl = newChildren[ni];
+            if (newEl is null or EmptyElement) continue;
+            Element oldEl;
+            do { oldEl = oldChildren[oi++]; } while (oldEl is null or EmptyElement);
+            // A child whose update can run its own setters or OnUpdate callback may have written the
+            // DPs the hook owns, so it is rewritten as the full walk would. That includes a reused
+            // (reference-equal) child, which still updates when it leads to a self-triggered component.
+            if ((!ReferenceEquals(oldEl, newEl) && !Element.AttachedEqual(oldEl.Attached, newEl.Attached))
+                || MayWriteAttached(newEl, reconciler))
+                attached(control, collection[live], newEl);
+            live++;
+        }
+        return true;
+
+        static int CountKept(Element[] children)
+        {
+            int n = 0;
+            foreach (var child in children)
+                if (child is not null and not EmptyElement) n++;
+            return n;
+        }
+    }
+
+    /// <summary>
+    /// As <see cref="ApplyChangedAttached"/>, after a pass that visited only the children at
+    /// <paramref name="visited"/> and whose elements are all the ones the previous pass mounted.
+    /// </summary>
+    private static bool ReapplyAttached(
+        Action<TControl, UIElement, Element> attached, TControl control,
+        UIElementCollection collection, Element[] children, int[] visited, Reconciler reconciler)
+    {
+        foreach (int i in visited)
+            if (MayWriteAttached(children[i], reconciler))
+                attached(control, collection[i], children[i]);
+        return true;
+    }
+
+    // Whether updating the child can run app code that writes its control's attached DPs. A component
+    // has no setters: those of its output run on the controls inside its wrapper. A record derived
+    // from one can have its own handler, and then its own setters.
+    private static bool MayWriteAttached(Element child, Reconciler reconciler) =>
+        child.Modifiers?.OnUpdateAction is not null
+        || (child is ComponentElement or FuncElement or MemoElement
+            ? reconciler.DispatchesToHandler(child.GetType())
+            : Reconciler.HasSetters(child));
+
     // ── Unmount strategy dispatch (issue #375) ───────────────────────
     //
     // When a parent control is unmounted, walk its children strategy and
@@ -464,9 +681,7 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         // owned by the reconciler-side BindKeyedItemsSource pipeline) plus
         // TabItemsHost / PreMountedItems (positional containers whose
         // realized content lives in TabViewItem / PivotItem / FlipViewItem
-        // ContentControl slots). Keyed-templated strategies tear down their
-        // realized containers via the reconciler-side pipeline; the
-        // positional binder strategies need explicit per-container teardown.
+        // ContentControl slots).
         //
         // Issue #375 — dispatch through the strategy's own Unbind hook
         // rather than iterating ItemsControl.Items. TabView populates
@@ -475,13 +690,6 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
         // GetCollection (TabView.TabItems / FlipView.Items / etc).
         if (strategy is IItemsBinderStrategy binder)
         {
-            if (strategy is ITemplatedItemsStrategy or IErasedTemplatedItemsStrategy)
-            {
-                // Keyed templated strategies — reconciler-side teardown of
-                // the realization channel runs out-of-band on container
-                // recycle; nothing to do here.
-                return;
-            }
             if (control is FrameworkElement fe)
                 binder.Unbind(fe, reconciler);
             return;
@@ -520,11 +728,12 @@ internal sealed class V1HandlerAdapter<TElement, TControl> : IV1HandlerEntry, IV
                 ItemsHostReconciliation.Unbind(ih, control, reconciler);
                 return;
 
-            case Imperative<TElement, TControl>:
-                // The handler owns reconciliation and child identity for
-                // an Imperative strategy; its own Unmount body is
-                // responsible for teardown (no generic walk possible
-                // because the engine has no view onto the slots).
+
+            case Imperative<TElement, TControl> imp:
+                // The handler owns reconciliation and child identity for an
+                // Imperative strategy, so it also owns teardown: the engine has
+                // no view onto the slots and runs the strategy's Unmount, if any.
+                imp.Unmount?.Invoke(new UnmountContext(reconciler), control);
                 return;
         }
     }

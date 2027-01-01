@@ -27,7 +27,7 @@ public sealed class AuthExpiredException(string message) : Exception(message);
 /// </summary>
 public sealed class CopilotSdkClient : IModelClient, IAsyncDisposable
 {
-    const string DefaultModel = "claude-sonnet-4.6";
+    const string DefaultModel = "claude-sonnet-5.6";
 
     readonly string _model;
     readonly SemaphoreSlim _initLock = new(1, 1);
@@ -50,11 +50,11 @@ public sealed class CopilotSdkClient : IModelClient, IAsyncDisposable
         {
             if (_client is not null) return _client;
             var options = new CopilotClientOptions();
-            // The SDK's default stdio transport looks ONLY for a CLI bundled next to
-            // the app (runtimes/<rid>/native/copilot.exe) and does not consult
-            // COPILOT_CLI_PATH. When the app was built without a bundled CLI (e.g.
-            // CopilotSkipCliDownload=true on a restricted network), resolve one at
-            // run time and pass it explicitly so generation still works.
+            // Without an explicit path the SDK uses COPILOT_CLI_PATH, then the CLI bundled next
+            // to the app (runtimes/<rid>/native). When the app was built without a bundled CLI (e.g.
+            // CopilotSkipCliDownload=true on a restricted network), resolve one at run time and
+            // pass it explicitly so generation still works. src/Reactor.Cli/Loc/CopilotRuntimeLocator.cs
+            // has its own copy of the install locations; keep the two in step.
             var cliPath = ResolveCliPath();
             if (cliPath is not null)
             {

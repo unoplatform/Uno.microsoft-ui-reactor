@@ -530,13 +530,6 @@ internal static class RemountView
         // A decorated named-slot host: the flyout's tag replaces the NavigationView's, and the
         // collapsed NavigationView never applies its template, so its PaneHeader is a slot only.
         Flyout(NavigationView([]).PaneHeader(TextBlock("remount-navslot-header")).IsVisible(false), TextBlock("remount-navslot-body")),
-#pragma warning disable CS0618 // the legacy node-mode ContentElement path still mounts controls
-        // Node content under a collapsed TreeView node is mounted but in no child walk. Kept in a
-        // keyed Memo so the root swap retains it (an updated TreeView rebuilds its nodes anyway).
-        Memo("remount-tree", static () => TreeView(new TreeViewNodeData("remount-tree-root", [
-            new TreeViewNodeData("remount-tree-child") { ContentElement = TextBlock("remount-tree-content") },
-        ]) { IsExpanded = false })),
-#pragma warning restore CS0618
         Component<RemountNested, int>(0));
 }
 
@@ -650,24 +643,43 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
         return null;
     }
 
-    // Items a root swap re-attributes. The retained CommandBarFlyout's command is checked apart
-    // (CheckFlyoutCommandOwner): a closed CommandBarFlyout's commands can be reset by a garbage
-    // collection (label and every value gone) whether or not Reactor publishes anything on them.
+    // Items a root swap re-attributes. Check the closed CommandBarFlyout's command separately:
+    // its retained control must preserve both its label and the current published owner.
     private static readonly string[] RetainedMenuItems =
         ["remount-menu-item", "remount-submenu-item", "remount-bar-item", "remount-primary", "remount-secondary",
          "remount-hidden-bar-item", "remount-hidden-primary", "remount-hidden-secondary"];
 
     private const string RetainedFlyoutCommand = "remount-command";
 
-    // The retained CommandBarFlyout's command names the owner, unless a collection already reset it
-    // (pre-existing, outside Reactor's control: the label goes too), in which case it is skipped.
+    // The installed flyout retains its commands across root swaps and collection (#1957).
+    // A reset label or missing owner is a regression, not a reason to skip the check.
     private async Task CheckFlyoutCommandOwner(string name, string owner)
     {
         bool owned = await Owned("remount-item:" + RetainedFlyoutCommand, owner);
-        if (RetainedFlyoutCommandLabels() != RetainedFlyoutCommand)
-            H.Skip(name, "the closed CommandBarFlyout's command was reset by a collection");
-        else
-            H.Check(name, owned, RetainedItemSource(RetainedFlyoutCommand) ?? "<not found>");
+        var labels = RetainedFlyoutCommandLabels();
+        H.Check(name, labels == RetainedFlyoutCommand && owned,
+            $"labels={labels}; source={RetainedItemSource(RetainedFlyoutCommand) ?? "<not found>"}");
+    }
+
+    // Force full GC after a root swap: the retained command must keep its label and renamed
+    // source value. Read its wrapper only after collection so this probe cannot supply retention.
+    private void CheckRenamedCommandSurvivesCollection(string name, string owner)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        // Read inside the check: a collected value throws from CsWinRT, which H.Check reports as a
+        // failure of this check instead of crashing the fixture.
+        H.Check(name, () =>
+        {
+            var command = (H.FindControl<WinUI.Button>(b => b.Content as string == "remount-commands-target")?.Flyout as WinUI.CommandBarFlyout)
+                ?.PrimaryCommands.FirstOrDefault() as WinUI.AppBarButton;
+            var label = command?.Label;
+            var value = command is null ? null : ReactorDiagnostics.GetSource(command);
+            Console.WriteLine($"# {name}: label={label ?? "<not found>"}; source={value ?? "<not found>"}");
+            return label == RetainedFlyoutCommand
+                && value?.Contains($"|owner={owner}|", StringComparison.Ordinal) == true;
+        });
     }
 
     // The tooltip a .WithToolTip modifier hung on the hosted AppBarButton (or on its host wrapper).
@@ -727,9 +739,6 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
                     is WinUI.Flyout { Content: WinUI.TextBlock ctxBody } ? ReactorDiagnostics.GetSource(ctxBody) : null,
                 "remount-navslot-header" => H.FindControl<WinUI.NavigationView>(nv => nv.PaneHeader is WinUI.TextBlock { Text: "remount-navslot-header" })?.PaneHeader
                     is WinUI.TextBlock paneHeader ? ReactorDiagnostics.GetSource(paneHeader) : null,
-                "remount-tree-content" => H.FindControl<WinUI.TreeView>(_ => true) is { RootNodes.Count: > 0 } tv
-                    && tv.RootNodes[0].Children.FirstOrDefault()?.Content is WinUI.TextBlock treeContent
-                    ? ReactorDiagnostics.GetSource(treeContent) : null,
                 "remount-inline-ui" => FlyoutOf(H.FindControl<WinUI.Button>(b => b.Content as string == "remount-rflyout-target"))?.Content
                     is WinUI.RichTextBlock rtb
                     && rtb.Blocks.FirstOrDefault() is Microsoft.UI.Xaml.Documents.Paragraph para
@@ -784,6 +793,7 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
                     RetainedItemSource(item) ?? "<not found>");
             host.Mount(new RemountRootB());
             await Harness.Render();
+            CheckRenamedCommandSurvivesCollection("ReactorSource_RootRemount_Host_RenamedCommandSurvivesCollection", nameof(RemountRootB));
             Console.WriteLine($"# remount (ReactorHost): {Source("remount-leaf")} / {Source("remount-nested")}");
             H.Check("ReactorSource_RootRemount_Host_LeafRenamed", await Owned("remount-leaf", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_Host_FlyoutContentRenamed", await Owned("remount-flyout-body", nameof(RemountRootB)));
@@ -791,7 +801,6 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
             H.Check("ReactorSource_RootRemount_Host_UnopenedNestedContentRenamed", await Owned("remount-nflyout-inner", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_Host_ContextFlyoutRenamed", await Owned("remount-ctx-body", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_Host_UnopenedInlineUIRenamed", await Owned("remount-inline-ui", nameof(RemountRootB)));
-            H.Check("ReactorSource_RootRemount_Host_CollapsedTreeNodeContentRenamed", await Owned("remount-tree-content", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_Host_DecoratedSlotContentRenamed", await Owned("remount-navslot-header", nameof(RemountRootB)));
             foreach (var item in RetainedMenuItems)
                 H.Check($"ReactorSource_RootRemount_Host_RetainedMenuItemRenamed_{item}", await Owned("remount-item:" + item, nameof(RemountRootB)),
@@ -834,9 +843,7 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
             // A keyed-memo root wrapped in modifiers is still a keyed-memo root: its realized
             // output keeps describing itself (element=TextBlock), with the host's root fields.
             var wrappedHost = H.CreateHost();
-            wrappedHost.Mount(_ => new ModifiedElement(
-                Memo(1, () => TextBlock("wrapped-memo-root")),
-                new ElementModifiers { Margin = new Thickness(2) }));
+            wrappedHost.Mount(_ => Memo(1, () => TextBlock("wrapped-memo-root")).Margin(2));
             await Harness.Render();
             var wrapped = Source("wrapped-memo-root");
             Console.WriteLine($"# wrapped keyed-memo root: {wrapped}");
@@ -852,7 +859,7 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
             var hostControl = new Microsoft.UI.Reactor.Hosting.ReactorHostControl();
             hostControl.Mount(new RemountRootA());
             H.SetContent(new WinUI.Border { Child = hostControl });
-            // A standalone ReactorHostControl is not ReactorApp.ActiveHost: poll its loop.
+            // A standalone ReactorHostControl isn't a host Harness.Render() drains: poll its loop.
             H.Check("ReactorSource_RootRemount_HostControl_FirstRoot", await Owned("remount-leaf", nameof(RemountRootA)));
             await CheckFlyoutCommandOwner("ReactorSource_RootRemount_HostControl_RetainedFlyoutCommandFirstRoot", nameof(RemountRootA));
             H.Check("ReactorSource_RootRemount_HostControl_HostedCommandToolTipFirstRoot", await Owned("remount-hosted-tip", nameof(RemountRootA)), HostedCommandTipSource() ?? "<not found>");
@@ -861,12 +868,12 @@ internal class ReactorSource_RootRemountRenamesOwner(Harness h) : SelfTestFixtur
                     RetainedItemSource(item) ?? "<not found>");
             hostControl.Mount(new RemountRootB());
             H.Check("ReactorSource_RootRemount_HostControl_LeafRenamed", await Owned("remount-leaf", nameof(RemountRootB)));
+            CheckRenamedCommandSurvivesCollection("ReactorSource_RootRemount_HostControl_RenamedCommandSurvivesCollection", nameof(RemountRootB));
             H.Check("ReactorSource_RootRemount_HostControl_FlyoutContentRenamed", await Owned("remount-flyout-body", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_HostControl_ComponentTargetFlyoutRenamed", await Owned("remount-cflyout-body", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_HostControl_UnopenedNestedContentRenamed", await Owned("remount-nflyout-inner", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_HostControl_ContextFlyoutRenamed", await Owned("remount-ctx-body", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_HostControl_UnopenedInlineUIRenamed", await Owned("remount-inline-ui", nameof(RemountRootB)));
-            H.Check("ReactorSource_RootRemount_HostControl_CollapsedTreeNodeContentRenamed", await Owned("remount-tree-content", nameof(RemountRootB)));
             H.Check("ReactorSource_RootRemount_HostControl_DecoratedSlotContentRenamed", await Owned("remount-navslot-header", nameof(RemountRootB)));
             Console.WriteLine($"# remount (ReactorHostControl): {Source("remount-leaf")} / {Source("remount-nested")}");
             foreach (var item in RetainedMenuItems)
@@ -1185,7 +1192,7 @@ internal class ReactorSource_ReentrantRootMount(Harness h) : SelfTestFixtureBase
             OutgoingRoot.MountReplacement = () => control.Mount(new ReplacementRoot());
             control.Mount(new OutgoingRoot());
             H.SetContent(new WinUI.Border { Child = control });
-            // A standalone ReactorHostControl is not ReactorApp.ActiveHost: poll its loop.
+            // A standalone ReactorHostControl isn't a host Harness.Render() drains: poll its loop.
             await Harness.WaitFor(() => H.FindControl<WinUI.TextBlock>(t => t.Text == "reentrant-replacement") is not null,
                 maxPasses: 32, perPassMs: 10);
             await Harness.Render();
@@ -1776,7 +1783,7 @@ internal class ReactorSource_AppFallbackNamesTheRoot(Harness h) : SelfTestFixtur
             };
             H.SetContent(new WinUI.Border { Child = control });
             control.Mount(new ThrowingSourceRoot());
-            // A standalone ReactorHostControl is not ReactorApp.ActiveHost: poll its loop.
+            // A standalone ReactorHostControl isn't a host Harness.Render() drains: poll its loop.
             await Harness.WaitFor(() => H.FindControl<WinUI.TextBlock>(t => t.Text == "source-fallback-control") is not null,
                 maxPasses: 32, perPassMs: 10);
             Check("ReactorSource_AppFallback_HostControl_NamesTheRoot", H.FindControl<WinUI.TextBlock>(t => t.Text == "source-fallback-control"));

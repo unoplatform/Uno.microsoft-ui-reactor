@@ -393,12 +393,12 @@ private static readonly HashSet<string> RtlLanguages = new()
     "ar", "he", "fa", "ur", "ps", "sd", "ug", "yi", "ku", "dv", "ha", "ks", "syr"
 };
 
-public static bool IsRtlLocale(string locale)
-{
-    var lang = locale.Split('-')[0].ToLowerInvariant();
-    return RtlLanguages.Contains(lang);
-}
 ```
+
+> **Note:** this sketch predates the shipped helper. `RtlHelper.IsRtlLocale` in
+> `src/Reactor/Core/Localization/RtlHelper.cs` is the source of truth: it honours an explicit
+> ISO 15924 script subtag first (`pa-Arab-PK` is RTL, `sd-Deva-IN` is LTR), splits on `-` or `_`,
+> and follows CLDR's default script per language, so bare `ku` and `ha` (Latin) are LTR.
 
 ---
 
@@ -694,7 +694,7 @@ mur loc translate --source Strings/en-US/ --target fr-FR,ar-SA
 mur loc translate --source Strings/en-US/ --target fr-FR --missing-only
 
 # Use a specific AI model
-mur loc translate --source Strings/en-US/ --target ja-JP --model gpt-5.4-mini
+mur loc translate --source Strings/en-US/ --target ja-JP --model gpt-6-luna
 ```
 
 **How it works:**

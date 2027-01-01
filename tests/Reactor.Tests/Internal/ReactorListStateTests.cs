@@ -117,6 +117,22 @@ public class ReactorListStateTests
     }
 
     [Fact]
+    public void Reset_Raises_One_Reset_Event_Not_One_Per_Row()
+    {
+        // Mount and the churn bailout both rebuild through Reset; one event per row used to
+        // cross into WinRT for each of them (issue #1919).
+        var state = new ReactorListState();
+        state.Reset([(0, "a"), (1, "b")]);
+        var actions = new List<global::System.Collections.Specialized.NotifyCollectionChangedAction>();
+        state.Source.CollectionChanged += (_, e) => actions.Add(e.Action);
+
+        state.Reset([(0, "x"), (1, "y"), (2, "z")]);
+
+        Assert.Equal([global::System.Collections.Specialized.NotifyCollectionChangedAction.Reset], actions);
+        Assert.Equal(["x", "y", "z"], state.Source.Select(r => r.Key));
+    }
+
+    [Fact]
     public void Source_Move_Raises_Move_Action_Not_Insert_Plus_Remove()
     {
         // This is the WinUI contract — Move on the OC produces a single Move
@@ -134,6 +150,26 @@ public class ReactorListStateTests
         state.Source.Move(0, 2);
 
         Assert.Equal(global::System.Collections.Specialized.NotifyCollectionChangedAction.Move, lastAction);
+    }
+
+    [Fact]
+    public void PinnedIndicesMayBeStale_Is_Set_By_Move_Remove_And_Reset_Only()
+    {
+        var state = new ReactorListState();
+        state.Reset([(0, "a"), (1, "b"), (2, "c")]);
+
+        bool After(global::System.Action change)
+        {
+            state.PinnedIndicesMayBeStale = false;
+            change();
+            return state.PinnedIndicesMayBeStale;
+        }
+
+        Assert.False(After(() => state.Source.Add(new ReactorRow { Index = 3, Key = "d" })));
+        Assert.False(After(() => state.Source[0] = new ReactorRow { Index = 0, Key = "a" }));
+        Assert.True(After(() => state.Source.Move(0, 2)));
+        Assert.True(After(() => state.Source.RemoveAt(0)));
+        Assert.True(After(() => state.Source.Clear()));
     }
 
     [Fact]
@@ -289,5 +325,31 @@ public class ReactorListStateTests
         KeyedListDiff.Apply(state, new[] { "a", "b", "c" }, static (k, _) => k);
 
         Assert.False(state.StructureChanged);
+    }
+
+    // Issue #1950: ElementFactory tells a Reset's recycles apart by ResetInProgress, which must
+    // hold for exactly the Reset raised by ReplaceAll, even when a handler throws.
+    [Fact]
+    public void ResetInProgress_Holds_Only_During_The_Reset_Event()
+    {
+        var state = new ReactorListState();
+        var seen = new List<(string Action, bool InProgress)>();
+        state.Source.CollectionChanged += (_, e) => seen.Add((e.Action.ToString(), state.Source.ResetInProgress));
+
+        state.Reset([(0, "a"), (1, "b")]);
+        state.Source.Add(new ReactorRow { Index = 2, Key = "c" });
+
+        Assert.Equal([("Reset", true), ("Add", false)], seen);
+        Assert.False(state.Source.ResetInProgress);
+    }
+
+    [Fact]
+    public void ResetInProgress_Cleared_When_A_Reset_Handler_Throws()
+    {
+        var state = new ReactorListState();
+        state.Source.CollectionChanged += (_, _) => throw new global::System.InvalidOperationException("handler");
+
+        Assert.Throws<global::System.InvalidOperationException>(() => state.Reset([(0, "a")]));
+        Assert.False(state.Source.ResetInProgress);
     }
 }

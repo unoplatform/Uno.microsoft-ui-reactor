@@ -227,13 +227,13 @@ public static class D3Charts
     /// <summary>Creates a positioned rectangle on a Canvas.</summary>
     public static RectangleElement D3Rect(double x, double y, double width, double height) =>
         Rectangle()
-            .Width(Math.Max(0, width)).Height(Math.Max(0, height))
+            .Size(Math.Max(0, width), Math.Max(0, height))
             .Canvas(x, y);
 
     /// <summary>Creates a circle (ellipse) positioned at center (cx, cy) with radius r.</summary>
     public static EllipseElement D3Circle(double cx, double cy, double r) =>
         Ellipse()
-            .Width(r * 2).Height(r * 2)
+            .Size(r * 2, r * 2)
             .Canvas(cx - r, cy - r);
 
     /// <summary>Creates a line between two points.</summary>
@@ -250,7 +250,6 @@ public static class D3Charts
     {
         return new()
         {
-            Data = pathData != null ? PathDataParser.Parse(pathData) : null,
             PathDataString = pathData,
             Stroke = stroke,
             Fill = fill,
@@ -263,7 +262,6 @@ public static class D3Charts
     {
         return new()
         {
-            Data = pathData != null ? PathDataParser.Parse(pathData) : null,
             PathDataString = pathData,
             Stroke = stroke,
             Fill = fill,
@@ -426,6 +424,18 @@ public static class D3Charts
         Func<double, string>? yTickName = null,
         bool xTickInteractive = false,
         bool yTickInteractive = false)
+        => D3AxesCore(xs.Ticks(xTicks), xs.Map, ys, left, top, width, height, yTicks,
+            xTickLabel, yTickLabel, xTickName, yTickName, xTickInteractive, yTickInteractive);
+
+    internal static Element[] D3AxesCore(IEnumerable<double> xValues, Func<double, double> xPosition,
+        LinearScale ys, double left, double top, double width, double height, int yTicks = 5,
+        Func<double, Element>? xTickLabel = null,
+        Func<double, Element>? yTickLabel = null,
+        Func<double, string>? xTickName = null,
+        Func<double, string>? yTickName = null,
+        bool xTickInteractive = false,
+        bool yTickInteractive = false,
+        bool centerXLabels = false)
     {
         var ab = ChartAxis;
         double bot = top + height;
@@ -438,16 +448,19 @@ public static class D3Charts
         };
 
         int xi = 0;
-        foreach (var t in xs.Ticks(xTicks))
+        foreach (var t in xValues)
         {
             if (xTickLabel is null)
             {
-                elements.Add(Text(xs.Map(t) - 12, bot + 4, Fmt(t), 10, ab)
+                var label = Text(xPosition(t) - 12, bot + 4, Fmt(t), 10, ab);
+                if (centerXLabels)
+                    label = label.Canvas(xPosition(t), bot + 4, anchorX: 0.5, anchorY: 0);
+                elements.Add(label
                     .AccessibilityView(Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw));
             }
             else
             {
-                var el = xTickLabel(t).Canvas(xs.Map(t), bot + 4, anchorX: 0.5, anchorY: 0);
+                var el = xTickLabel(t).Canvas(xPosition(t), bot + 4, anchorX: 0.5, anchorY: 0);
                 if (xTickName is not null)
                     el = el.AutomationName(xTickName(t));
                 // Issue #162: key by the interactive flag so toggling it forces a remount

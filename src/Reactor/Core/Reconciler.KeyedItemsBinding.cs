@@ -201,6 +201,8 @@ public sealed partial class Reconciler
             // erased-TItem changed under us) — full replacement.
             var fresh = BuildListStateForKeyedSource(source, ir);
             SetListState(ir, fresh);
+            // A rebind replaces what the host shows (perf `changes`).
+            CountPerfChanges();
             ir.ItemsSource = fresh.Source;
             var factory = factorySource.CreateFactory(this, requestRerender, _pool);
             factorySource.AttachListStateToFactory(factory, fresh);
@@ -228,6 +230,8 @@ public sealed partial class Reconciler
         {
             var fresh = BuildListStateForKeyedSource(source, ir);
             SetListState(ir, fresh);
+            // A rebind replaces what the host shows (perf `changes`).
+            CountPerfChanges();
             ir.ItemsSource = fresh.Source;
             factorySource.AttachListStateToFactory(factory, fresh);
             return;
@@ -286,6 +290,8 @@ public sealed partial class Reconciler
 
         var fresh = BuildListStateForKeyedSource(source, iv);
         SetListState(iv, fresh);
+        // A rebind replaces what the host shows (perf `changes`).
+        CountPerfChanges();
         iv.ItemsSource = fresh.Source;
         var replacementFactory = itemsViewSource.CreateFactory(this, requestRerender, _pool);
         itemsViewSource.AttachListStateToFactory(replacementFactory, fresh);
@@ -305,6 +311,8 @@ public sealed partial class Reconciler
         {
             var fresh = BuildListStateForKeyedSource(source, iv);
             SetListState(iv, fresh);
+            // A rebind replaces what the host shows (perf `changes`).
+            CountPerfChanges();
             iv.ItemsSource = fresh.Source;
             itemsViewSource.AttachListStateToFactory(factory, fresh);
             return;
@@ -349,18 +357,9 @@ public sealed partial class Reconciler
             lvb.SelectionChanged += (s, _) =>
             {
                 var c = (WinUI.ListViewBase)s!;
-                if (GetElementTag(c) is not TemplatedListElementBase tel) return;
-                tel.InvokeSelectionChanged(c.SelectedIndex);
-                if (tel.HasMultiSelectionCallback)
-                {
-                    var snapshot = new List<int>(c.SelectedItems.Count);
-                    foreach (var item in c.SelectedItems)
-                    {
-                        if (item is ReactorRow row) snapshot.Add(row.Index);
-                        else if (item is int i) snapshot.Add(i);
-                    }
-                    tel.InvokeMultiSelectionChanged(snapshot);
-                }
+                if (!TryGetReactorState(c, out var st) || st.ListState is { KeepingSelection: true }) return;
+                if (st.Element is not TemplatedListElementBase tel) return;
+                KeyedListSelection.Dispatch(c, tel);
             };
             // ItemClick is on Selector via the per-type events. ListView
             // and GridView expose it as a typed event; cast and subscribe
@@ -409,21 +408,40 @@ public sealed partial class Reconciler
         {
             var fresh = BuildListStateForKeyedSource(source, lvb);
             SetListState(lvb, fresh);
+            // A rebind replaces what the host shows (perf `changes`).
+            CountPerfChanges();
             lvb.ItemsSource = fresh.Source;
         }
         else
         {
             var ambient = AnimationAmbient.Current;
             var keyAdapter = new KeyedSourceKeyAdapter(source);
-            var stats = KeyedListDiff.Apply(
-                existing,
-                keyAdapter,
-                static (k, _) => k,
-                _logger,
-                lvb.GetType().Name,
-                ambient,
-                controlInstance: lvb,
-                attribution: KeyedListAttributionFor(source as Element));
+            // Issue #1955 — a Move clears the ListViewBase selection; put it back on its rows. Only
+            // for a templated list, whose SelectionChanged handler above can be held off.
+            var owner = source as TemplatedListElementBase;
+            // The adapter stamps the new element after the update, so the tag is still the old one.
+            int previousIndex = (GetElementTag(lvb) as TemplatedListElementBase)?.GetSelectedIndex() ?? -1;
+            var selection = owner is not null ? KeyedListSelection.Capture(lvb, existing) : default;
+            KeyedListDiff.DiffStats stats;
+            bool selectedRowLeft;
+            try
+            {
+                stats = KeyedListDiff.Apply(
+                    existing,
+                    keyAdapter,
+                    static (k, _) => k,
+                    _logger,
+                    lvb.GetType().Name,
+                    ambient,
+                    controlInstance: lvb,
+                    attribution: KeyedListAttributionFor(source as Element));
+                selectedRowLeft = selection.Restore(lvb, reordered: stats.Moves > 0 || stats.Bailout);
+            }
+            finally
+            {
+                selection.End();
+            }
+            if (owner is not null) selection.Report(lvb, owner, previousIndex, selectedRowLeft);
 
             if (ambient is { HasEffect: true } && stats.MovedRows is { Count: > 0 } movedRows)
             {
@@ -431,7 +449,7 @@ public sealed partial class Reconciler
                 {
                     var container = lvb.ContainerFromIndex(movedRows[i].Index) as UIElement;
                     if (container is not null)
-                        ApplyAmbientEnterAnimation(container, ambient.Kind);
+                        ApplyAmbientEnterAnimation(container, ambient.Kind, this);
                 }
             }
         }
@@ -441,7 +459,8 @@ public sealed partial class Reconciler
 
     private ReactorListState BuildListStateForKeyedSource(IKeyedItemSource source, object control)
     {
-        var state = new ReactorListState();
+        // A bare ItemsRepeater has no selection or scroll anchoring for a Reset to drop.
+        var state = new ReactorListState { ReorderWithReset = control is WinUI.ItemsRepeater };
         state.Reset(KeyedListDiff.SeedKeys(
             source, source.ItemCount, static (s, i) => s.GetKeyAt(i),
             _logger, control.GetType().Name, control, KeyedListAttributionFor(source as Element)));
@@ -502,6 +521,8 @@ public sealed partial class Reconciler
         {
             var fresh = BuildListStateForItems(items, keySelector, lvb, attribution);
             SetListState(lvb, fresh);
+            // A rebind replaces what the host shows (perf `changes`).
+            CountPerfChanges();
             lvb.ItemsSource = fresh.Source;
             // Refresh realized containers below so already-bound items pick
             // up new content even without a structural change.
@@ -529,7 +550,7 @@ public sealed partial class Reconciler
                 {
                     var container = lvb.ContainerFromIndex(movedRows[i].Index) as UIElement;
                     if (container is not null)
-                        ApplyAmbientEnterAnimation(container, ambient.Kind);
+                        ApplyAmbientEnterAnimation(container, ambient.Kind, this);
                 }
             }
         }
