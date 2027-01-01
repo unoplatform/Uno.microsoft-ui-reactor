@@ -1,3 +1,4 @@
+using Microsoft.UI.Reactor.Animation;
 using Microsoft.UI.Reactor.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -1147,6 +1148,48 @@ public class ElementTests
     // a stale resolved brush in fe.Resources[key].
 
     [Fact]
+    public void ThemeBindingsEqual_UsesCustomEnumerationAndDisposesOnMismatch()
+    {
+        var left = new CustomBindings { ["Foreground"] = Theme.Accent };
+        var right = new Dictionary<string, ThemeRef> { ["Foreground"] = Theme.Accent };
+        Assert.False(Element.ThemeBindingsEqual(left, right));
+        Assert.True(left.Disposed);
+    }
+
+    private sealed class CustomBindings : Dictionary<string, ThemeRef>, IEnumerable<KeyValuePair<string, ThemeRef>>
+    {
+        public bool Disposed { get; private set; }
+
+        IEnumerator<KeyValuePair<string, ThemeRef>> IEnumerable<KeyValuePair<string, ThemeRef>>.GetEnumerator()
+        {
+            try { yield return new("Foreground", new ThemeRef("CustomBrush")); }
+            finally { Disposed = true; }
+        }
+    }
+
+    [Fact]
+    public void ShallowEquals_RebuiltThemeContextAndResources_DoNotBoxEnumerators()
+    {
+        var context = new Context<string>("default");
+        Element Build(string value) => TextBlock("same").Foreground(Theme.Accent)
+            .Provide(context, value)
+            .Resources(r => r.Set("Size", 42.0).Set("Color", Theme.Accent));
+        var left = Build("a");
+        var right = Build("a");
+        Assert.False(Element.ShallowEquals(left, Build("b")));
+        for (int i = 0; i < 128; i++) Element.ShallowEquals(left, right);
+
+        const int iterations = 1024;
+        int equal = 0;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++)
+            if (Element.ShallowEquals(left, right)) equal++;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(iterations, equal);
+        Assert.InRange(allocated, 0, iterations);
+    }
+
+    [Fact]
     public void ShallowEquals_ResourceOverrides_TransitionAway_NotEqual()
     {
         // old carries a ThemeRef override; new drops it while otherwise identical.
@@ -1193,6 +1236,39 @@ public class ElementTests
         var a = TextBlock("Hello").Resources(r => r.Set("ControlCornerRadius", 8.0));
         var b = TextBlock("Hello").Resources(r => r.Set("ControlCornerRadius", 8.0));
         Assert.True(Element.ShallowEquals(a, b));
+    }
+
+    [Fact]
+    public void ShallowEquals_AnimationConfig_Changes_DeclineSkip()
+    {
+        var plain = Button("Go");
+        var animated = plain.Animate(Curve.Ease(300), AnimateProperty.Opacity);
+        var changed = new[]
+        {
+            plain,
+            plain.Animate(Curve.Ease(600), AnimateProperty.Opacity),
+            plain.Animate(Curve.Ease(300), AnimateProperty.Opacity | AnimateProperty.Scale),
+        };
+
+        foreach (var other in changed)
+        {
+            Assert.False(Element.ShallowEquals(animated, other));
+            Assert.False(Element.ShallowEquals(other, animated));
+            Assert.False(Element.CanSkipUpdate(animated, other));
+            Assert.False(Element.CanSkipUpdate(other, animated));
+        }
+    }
+
+    [Fact]
+    public void ShallowEquals_Equal_AnimationConfig_Still_CanSkip()
+    {
+        var first = Button("Go").Animate(Curve.Ease(300), AnimateProperty.Opacity);
+        var second = Button("Go").Animate(Curve.Ease(300), AnimateProperty.Opacity);
+
+        Assert.NotSame(first.AnimationConfig, second.AnimationConfig);
+        Assert.NotSame(first.AnimationConfig!.Curve, second.AnimationConfig!.Curve);
+        Assert.True(Element.ShallowEquals(first, second));
+        Assert.True(Element.CanSkipUpdate(first, second));
     }
 
     // ── Test component stubs ────────────────────────────────────────

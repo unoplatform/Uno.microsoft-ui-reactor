@@ -285,7 +285,7 @@ public sealed class ChartElement<T> : IChartAccessibilityData
 
     public Element ToElement()
     {
-        var chart = BuildElement(Data);
+        var chart = BuildElement(Data, out var pointPositions);
 
         // Wrap with keyboard navigator if interactive
         if (_interactive)
@@ -298,6 +298,8 @@ public sealed class ChartElement<T> : IChartAccessibilityData
                 chart, this, _width, _height, _disableKeyboard,
                 new Accessibility.ChartKeyboardOptions
                 {
+                    PointPosition = pointPositions is null ? null : (si, pi) =>
+                        si == 0 && pi >= 0 && pi < pointPositions.Length ? pointPositions[pi] : null,
                     OnPointInvoke = _onPointInvoke is { } handler
                         ? (si, pi) =>
                         {
@@ -328,42 +330,70 @@ public sealed class ChartElement<T> : IChartAccessibilityData
         return chart.ToElement();
     }
 
-    private Element BuildElement(IReadOnlyList<T> data)
+    private Element BuildElement(IReadOnlyList<T> data, out (double X, double Y)?[]? pointPositions)
     {
-        var chartName = _title ?? "Plot area";
-        if (data.Count == 0)
-            return AttachChartData(D3Canvas(_width, _height))
-                .AutomationName(chartName);
-
+        pointPositions = ChartType == ChartType.Bar ? new (double X, double Y)?[data.Count] : null;
+        var chartName = _title ?? Localization.ReactorStrings.Get(Localization.ReactorStringKeys.ChartPlotArea);
+        var structuralName = _title is null ? chartName : null;
         double plotLeft = _marginLeft, plotTop = _marginTop;
         double plotWidth = _width - _marginLeft - _marginRight;
         double plotHeight = _height - _marginTop - _marginBottom;
 
-        var (xMin, xMax) = D3Extent.Extent(data, XAccessor);
-        var (yMin, yMax) = D3Extent.Extent(data, YAccessor);
+        if (data.Count == 0)
+            return AttachChartData(D3Canvas(_width, _height), structuralName)
+                .AutomationName(chartName);
+
+        // No room left for a plot inside the axis margins (a small .FitParent() slot, or a size at
+        // or below the margins): an empty canvas rather than reversed or overflowing geometry, still
+        // handed to OnReady. Written as "has room" so a NaN size takes the empty path too.
+        bool hasPlot = plotWidth > 0 && plotHeight > 0;
+        if (!hasPlot)
+        {
+            var empty = D3Canvas(Math.Max(0, _width), Math.Max(0, _height));
+            if (_onReady is { } onReady)
+                empty = empty.Set(c => onReady(new ChartHandle<T>(c)));
+            return AttachChartData(empty, structuralName).AutomationName(chartName);
+        }
+
+        var (xMin, xMax) = FiniteExtent(data, XAccessor);
+        var (yMin, yMax) = YDomain(data);
         var xScale = new LinearScale([xMin, xMax], [plotLeft, plotLeft + plotWidth]).Nice();
-        var yScale = new LinearScale([yMin, yMax], [plotTop + plotHeight, plotTop]).Nice();
+        var barLayout = ChartType == ChartType.Bar
+            ? BuildBarLayout(data, plotLeft, plotTop, plotWidth, plotHeight)
+            : default;
+        if (ChartType == ChartType.Bar)
+            pointPositions = barLayout.PointPositions;
+        var yScale = ChartType == ChartType.Bar ? barLayout.YScale :
+            new LinearScale([yMin, yMax], [plotTop + plotHeight, plotTop]).Nice();
 
         var canvas = D3Canvas(_width, _height,
             [.. _showGrid ? D3Grid(yScale, plotLeft, plotWidth) : [],
-             .. RenderData(data, xScale, yScale, plotLeft, plotTop, plotWidth, plotHeight),
-             .. _showAxes ? D3Axes(xScale, yScale, plotLeft, plotTop, plotWidth, plotHeight,
+             .. ChartType == ChartType.Bar ? RenderBars(barLayout.Bars) :
+                    RenderData(data, xScale, yScale, plotLeft, plotTop, plotWidth, plotHeight),
+             .. !_showAxes ? [] : ChartType == ChartType.Bar ?
+                D3AxesCore(barLayout.XTicks,
+                    x => barLayout.XScale.Map(x) + barLayout.XScale.Bandwidth / 2,
+                    yScale, plotLeft, plotTop, plotWidth, plotHeight,
                     xTickLabel: _xTickLabelView, yTickLabel: _yTickLabelView,
                     xTickInteractive: _xTickInteractive, yTickInteractive: _yTickInteractive,
-                    xTickName: _xTickName, yTickName: _yTickName) : []]);
+                    xTickName: _xTickName, yTickName: _yTickName, centerXLabels: true) :
+                D3Axes(xScale, yScale, plotLeft, plotTop, plotWidth, plotHeight,
+                    xTickLabel: _xTickLabelView, yTickLabel: _yTickLabelView,
+                    xTickInteractive: _xTickInteractive, yTickInteractive: _yTickInteractive,
+                    xTickName: _xTickName, yTickName: _yTickName)]);
 
         if (_onReady is { } cb)
             canvas = canvas.Set(c => cb(new ChartHandle<T>(c)));
 
-        canvas = AttachChartData(canvas);
+        canvas = AttachChartData(canvas, structuralName);
 
         // Viewport UIA: plot area gets accessible name, live region, and item status
         var seriesCount = ((IChartAccessibilityData)this).Series.Count;
-        var itemStatus = $"{seriesCount} series, {data.Count} points";
+        var itemStatus = Localization.ReactorStrings.Format(Localization.ReactorStringKeys.ChartItemStatus, ("seriesCount", seriesCount.ToString()), ("pointCount", data.Count.ToString()));
         if (_xUnits is not null || _yUnits is not null)
         {
             var units = new[] { _xUnits, _yUnits }.Where(u => u is not null);
-            itemStatus += $" ({string.Join(", ", units)})";
+            itemStatus = Localization.ReactorStrings.Format(Localization.ReactorStringKeys.ChartItemStatusWithUnits, ("status", itemStatus), ("units", string.Join(", ", units)));
         }
 
         return canvas
@@ -372,9 +402,10 @@ public sealed class ChartElement<T> : IChartAccessibilityData
             .ItemStatus(itemStatus);
     }
 
-    private Core.CanvasElement AttachChartData(Core.CanvasElement canvas) =>
+    private Core.CanvasElement AttachChartData(Core.CanvasElement canvas, string? structuralName = null) =>
         (Core.CanvasElement)canvas.SetAttached(new Accessibility.ChartA11yData(this)
         {
+            StructuralName = structuralName,
             IsColorOnly = _colorOnly,
             IsRawColors = _rawColors,
             CustomPalette = _palette,
@@ -392,65 +423,125 @@ public sealed class ChartElement<T> : IChartAccessibilityData
     // which constructs a SolidColorBrush and therefore needs WinUI COM.
     internal Core.CanvasElement AttachChartDataForTest(Core.CanvasElement canvas) => AttachChartData(canvas);
 
+    /// <summary>
+    /// A childless canvas carrying this chart's accessibility metadata, for the
+    /// <see cref="Accessibility.ChartScannerHint"/> that <c>.FitParent()</c> attaches. Builds no
+    /// geometry, so it needs neither the committed size nor WinUI.
+    /// </summary>
+    internal Core.CanvasElement ScannerCanvas() => AttachChartData(new Core.CanvasElement([]));
+
     private Element[] RenderData(IReadOnlyList<T> data, LinearScale xScale, LinearScale yScale,
         double plotLeft, double plotTop, double plotWidth, double plotHeight)
     {
         return ChartType switch
         {
             ChartType.Line => RenderLine(data, xScale, yScale),
-            ChartType.Bar => RenderBars(data, xScale, yScale, plotTop, plotWidth, plotHeight),
             ChartType.Area => RenderArea(data, xScale, yScale, plotTop, plotHeight),
             _ => [],
         };
     }
+
+    // D3Extent skips NaN but keeps ±Infinity (as d3.extent does), and one infinite sample would
+    // stretch the domain so far that every point maps to a non-finite coordinate. Domains come
+    // from finite samples only; the invalid rows stay in the data and FiniteDefined gaps them.
+    private static (double min, double max) FiniteExtent(IEnumerable<T> data, Func<T, double> accessor) =>
+        D3Extent.Extent(data, d => accessor(d) is var v && double.IsFinite(v) ? v : double.NaN);
+
+    private (double min, double max) YDomain(IReadOnlyList<T> data)
+    {
+        var (min, max) = FiniteExtent(data, YAccessor);
+        return ChartType == ChartType.Bar ? (Math.Min(0, min), Math.Max(0, max)) : (min, max);
+    }
+
+    // Non-finite samples, and points that map to a non-finite coordinate, become gaps, as with
+    // D3's line.defined; otherwise the path markup is rejected and nothing is drawn. The raw values
+    // are checked too: a constant domain maps every input, ±Infinity included, to the range midpoint.
+    // Internal for unit tests.
+    internal Func<T, int, bool> FiniteDefined(LinearScale xScale, LinearScale yScale) =>
+        (d, _) => XAccessor(d) is var x && YAccessor(d) is var y
+            && double.IsFinite(x) && double.IsFinite(y)
+            && double.IsFinite(xScale.Map(x)) && double.IsFinite(yScale.Map(y));
 
     private Element[] RenderLine(IReadOnlyList<T> data, LinearScale xScale, LinearScale yScale)
     {
         return [D3LinePath(data,
             d => xScale.Map(XAccessor(d)),
             d => yScale.Map(YAccessor(d)),
-            stroke: Brush(_stroke), strokeWidth: _strokeWidth)];
+            stroke: Brush(_stroke), strokeWidth: _strokeWidth,
+            defined: FiniteDefined(xScale, yScale))];
     }
 
     private Element[] RenderArea(IReadOnlyList<T> data, LinearScale xScale, LinearScale yScale,
         double plotTop, double plotHeight)
     {
         double baseline = plotTop + plotHeight;
-        return [
-            D3AreaPath(data,
-                d => xScale.Map(XAccessor(d)),
+        var defined = FiniteDefined(xScale, yScale);
+        var area = AreaGenerator.Create(
+                (T d) => xScale.Map(XAccessor(d)),
                 _ => baseline,
-                d => yScale.Map(YAccessor(d)),
-                fill: Brush(_fill, _fillOpacity)),
+                d => yScale.Map(YAccessor(d)))
+            .SetDefined(defined);
+        return [
+            D3Path(area.Generate(data), fill: Brush(_fill, _fillOpacity)),
             D3LinePath(data,
                 d => xScale.Map(XAccessor(d)),
                 d => yScale.Map(YAccessor(d)),
-                stroke: Brush(_stroke), strokeWidth: _strokeWidth),
+                stroke: Brush(_stroke), strokeWidth: _strokeWidth,
+                defined: defined),
         ];
     }
 
-    private Element[] RenderBars(IReadOnlyList<T> data, LinearScale xScale, LinearScale yScale,
-        double plotTop, double plotWidth, double plotHeight)
+    internal (BandScale<double> XScale, LinearScale YScale, double[] XTicks,
+        (double X, double Y)?[] PointPositions,
+        (int Index, double X, double Y, double Width, double Height)[] Bars) BuildBarLayout(
+        IReadOnlyList<T> data, double plotLeft, double plotTop, double plotWidth, double plotHeight)
     {
-        double barW = Math.Max(1, plotWidth / data.Count * 0.8);
-        double baseline = plotTop + plotHeight;
-        var fillBrush = Brush(_fill);
-        return data.Select((d, i) =>
+        var xs = new BandScale<double>()
+            .SetDomain(data.Select(XAccessor).Where(double.IsFinite).ToArray())
+            .SetRange(plotLeft, plotLeft + plotWidth)
+            .SetPaddingInner(0.2).SetPaddingOuter(0.1);
+        var (min, max) = YDomain(data);
+        var ys = new LinearScale([min, max], [plotTop + plotHeight, plotTop]).Nice();
+        double baseline = ys.Map(0);
+        var bars = new List<(int Index, double X, double Y, double Width, double Height)>();
+        var positions = new (double X, double Y)?[data.Count];
+        for (int i = 0; i < data.Count; i++)
         {
-            double cx = xScale.Map(XAccessor(d)), cy = yScale.Map(YAccessor(d));
-            return (Element)(D3Rect(cx - barW / 2, cy, barW, Math.Max(0, baseline - cy))
-                with { Fill = fillBrush, RadiusX = 2, RadiusY = 2, Key = $"bar-{i}" });
-        }).ToArray();
+            double x = XAccessor(data[i]), y = YAccessor(data[i]);
+            if (!double.IsFinite(x) || !double.IsFinite(y))
+                continue;
+            double left = xs.Map(x), endpoint = ys.Map(y);
+            if (!double.IsFinite(left) || !double.IsFinite(endpoint) || !double.IsFinite(baseline))
+                continue;
+            bars.Add((i, left, Math.Min(baseline, endpoint), xs.Bandwidth, Math.Abs(baseline - endpoint)));
+            positions[i] = (left + xs.Bandwidth / 2, endpoint);
+        }
+        var domain = xs.Domain;
+        int tickStride = Math.Max(1, (int)Math.Min(domain.Length, Math.Ceiling(40 / xs.Step)));
+        var ticks = domain.Where((_, i) => i % tickStride == 0).ToArray();
+        return (xs, ys, ticks, positions, bars.ToArray());
+    }
+
+    private Element[] RenderBars((int Index, double X, double Y, double Width, double Height)[] bars)
+    {
+        var fillBrush = Brush(_fill);
+        return bars.Select(b => (Element)(D3Rect(b.X, b.Y, b.Width, b.Height)
+            with { Fill = fillBrush, RadiusX = 2, RadiusY = 2, Key = $"bar-{b.Index}" })).ToArray();
     }
 
     internal static SolidColorBrush ColorToBrush(string color) { var c = D3Color.Parse(color); return new SolidColorBrush(global::Windows.UI.Color.FromArgb((byte)(c.Opacity * 255), c.R, c.G, c.B)); }
-    internal static Geometry ParsePathData(string pathData) => PathDataParser.Parse(pathData);
 
     // ── IChartAccessibilityData ──────────────────────────────────────
 
     string? IChartAccessibilityData.Name => _title;
     string? IChartAccessibilityData.Description => _description;
-    string IChartAccessibilityData.ChartTypeName => ChartType.ToString();
+
+    string IChartAccessibilityData.ChartTypeName => Localization.ReactorStrings.Get(ChartType switch
+    {
+        ChartType.Bar => Localization.ReactorStringKeys.ChartTypeBar,
+        ChartType.Area => Localization.ReactorStringKeys.ChartTypeArea,
+        _ => Localization.ReactorStringKeys.ChartTypeLine,
+    });
 
     IReadOnlyList<ChartSeriesDescriptor> IChartAccessibilityData.Series
     {
@@ -458,7 +549,7 @@ public sealed class ChartElement<T> : IChartAccessibilityData
         {
             if (Data.Count == 0) return [];
 
-            var seriesName = _seriesNames?.Length > 0 ? _seriesNames[0] : "Series 1";
+            var seriesName = _seriesNames?.Length > 0 ? _seriesNames[0] : Localization.ReactorStrings.Get(Localization.ReactorStringKeys.ChartDefaultSeriesName);
 
             var points = Data.Select((d, i) =>
             {
@@ -479,8 +570,8 @@ public sealed class ChartElement<T> : IChartAccessibilityData
         {
             if (Data.Count == 0) return [];
 
-            var (xMin, xMax) = D3Extent.Extent(Data, XAccessor);
-            var (yMin, yMax) = D3Extent.Extent(Data, YAccessor);
+            var (xMin, xMax) = FiniteExtent(Data, XAccessor);
+            var (yMin, yMax) = YDomain(Data);
 
             return [
                 new ChartAxisDescriptor(ChartAxisType.X, _xAxisLabel, xMin, xMax, _xUnits),
@@ -502,11 +593,6 @@ public sealed class ChartHandle<T>
     internal ChartHandle(Microsoft.UI.Xaml.Controls.Canvas canvas) { _canvas = canvas; }
 
     public Microsoft.UI.Xaml.Controls.Canvas Canvas => _canvas;
-
-    /// <summary>Re-renders the chart with new data. Prefer state-driven re-renders instead.</summary>
-    [Obsolete("Use state-driven re-renders (e.g. setData(newData)) instead of ChartHandle.Redraw. " +
-              "Charts are now native Reactor elements that diff efficiently.")]
-    public void Redraw(IReadOnlyList<T> data) { }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -722,7 +808,8 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
 
     private Element BuildElement(IReadOnlyList<T> data)
     {
-        var chartName = _title ?? "Plot area";
+        var chartName = _title ?? Localization.ReactorStrings.Get(Localization.ReactorStringKeys.ChartPlotArea);
+        var structuralName = _title is null ? chartName : null;
 
         // Clamp width/height to a safe finite, non-negative range up front. Canvas
         // rejects NaN/negative dimensions and ArcGenerator must never see negative
@@ -732,7 +819,7 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
         double h = double.IsFinite(_height) && _height > 0 ? _height : 0;
 
         if (data.Count == 0)
-            return AttachChartData(D3Canvas(w, h))
+            return AttachChartData(D3Canvas(w, h), structuralName)
                 .AutomationName(chartName);
 
         var palette = _colorPalette ?? D3Color.Category10;
@@ -744,8 +831,12 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
         // caller passed bogus dimensions): emit an empty canvas rather than feeding
         // non-positive radii into ArcGenerator and tripping Path.Data validation.
         if (outerRadius <= 0 || innerRadius >= outerRadius)
-            return AttachChartData(D3Canvas(w, h))
-                .AutomationName(chartName);
+        {
+            var empty = D3Canvas(w, h);
+            if (_onReady is { } onReady)
+                empty = empty.Set(c => onReady(new PieChartHandle<T>(c)));
+            return AttachChartData(empty, structuralName).AutomationName(chartName);
+        }
 
         var whiteBrush = new SolidColorBrush(Microsoft.UI.Colors.White);
 
@@ -764,19 +855,20 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
         if (_onReady is { } cb)
             canvas = canvas.Set(c => cb(new PieChartHandle<T>(c)));
 
-        canvas = AttachChartData(canvas);
+        canvas = AttachChartData(canvas, structuralName);
 
         // Viewport UIA: plot area gets accessible name, live region, and item status
-        var itemStatus = $"1 series, {data.Count} slices";
+        var itemStatus = Localization.ReactorStrings.Format(Localization.ReactorStringKeys.ChartPieItemStatus, ("sliceCount", data.Count.ToString()));
         return canvas
             .AutomationName(chartName)
             .LiveRegion(Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite)
             .ItemStatus(itemStatus);
     }
 
-    private Core.CanvasElement AttachChartData(Core.CanvasElement canvas) =>
+    private Core.CanvasElement AttachChartData(Core.CanvasElement canvas, string? structuralName = null) =>
         (Core.CanvasElement)canvas.SetAttached(new Accessibility.ChartA11yData(this)
         {
+            StructuralName = structuralName,
             IsColorOnly = _colorOnly,
             CustomPalette = ScannerPalette,
             CustomPaletteModifier = ScannerPaletteModifier,
@@ -788,6 +880,9 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
     // tests can pin PieChartElement<T>'s own .ChartBackground(...) → ChartA11yData wiring without
     // building the chart's D3Canvas, which constructs a SolidColorBrush and therefore needs WinUI COM.
     internal Core.CanvasElement AttachChartDataForTest(Core.CanvasElement canvas) => AttachChartData(canvas);
+
+    /// <inheritdoc cref="ChartElement{T}.ScannerCanvas"/>
+    internal Core.CanvasElement ScannerCanvas() => AttachChartData(new Core.CanvasElement([]));
 
     // Non-finite offsets would propagate NaN/Infinity into Canvas.Left/Top and
     // can crash WinUI layout — treat them as 0 to match how Width/Height/InnerRadius
@@ -887,7 +982,8 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
 
     string? IChartAccessibilityData.Name => _title;
     string? IChartAccessibilityData.Description => _description;
-    string IChartAccessibilityData.ChartTypeName => "Pie";
+
+    string IChartAccessibilityData.ChartTypeName => Localization.ReactorStrings.Get(Localization.ReactorStringKeys.ChartTypePie);
 
     IReadOnlyList<ChartSeriesDescriptor> IChartAccessibilityData.Series
     {
@@ -899,12 +995,12 @@ public sealed class PieChartElement<T> : IChartAccessibilityData
             var points = Data.Select((d, i) =>
             {
                 var value = ValueAccessor(d);
-                var label = LabelAccessor?.Invoke(d) ?? _labelName?.Invoke(d) ?? $"Slice {i + 1}";
+                var label = LabelAccessor?.Invoke(d) ?? _labelName?.Invoke(d) ?? Localization.ReactorStrings.Format(Localization.ReactorStringKeys.ChartPieSliceName, ("index", (i + 1).ToString()));
                 string? customLabel = _dataLabel?.Invoke(d, i);
                 return new ChartPointDescriptor(label, value, customLabel);
             }).ToArray();
 
-            var seriesName = _seriesNames?.Length > 0 ? _seriesNames[0] : "Slices";
+            var seriesName = _seriesNames?.Length > 0 ? _seriesNames[0] : Localization.ReactorStrings.Get(Localization.ReactorStringKeys.ChartPieSeriesName);
             return [new ChartSeriesDescriptor(seriesName, points)];
         }
     }
@@ -921,11 +1017,6 @@ public sealed class PieChartHandle<T>
     private readonly Microsoft.UI.Xaml.Controls.Canvas _canvas;
     internal PieChartHandle(Microsoft.UI.Xaml.Controls.Canvas canvas) { _canvas = canvas; }
     public Microsoft.UI.Xaml.Controls.Canvas Canvas => _canvas;
-
-    /// <summary>Re-renders the chart with new data. Prefer state-driven re-renders instead.</summary>
-    [Obsolete("Use state-driven re-renders (e.g. setData(newData)) instead of PieChartHandle.Redraw. " +
-              "Charts are now native Reactor elements that diff efficiently.")]
-    public void Redraw(IReadOnlyList<T> data) { }
 }
 
 /// <summary>

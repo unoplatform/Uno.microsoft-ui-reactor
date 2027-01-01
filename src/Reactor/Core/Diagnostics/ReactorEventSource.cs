@@ -4,7 +4,8 @@ namespace Microsoft.UI.Reactor.Core.Diagnostics;
 
 /// <summary>
 /// ETW/EventPipe provider for Reactor internals. Emits reconcile, render,
-/// state-change, lifecycle, and MCP-dispatch events.
+/// state-change and lifecycle events. (The MCP-dispatch events are still declared but
+/// no longer emitted.)
 ///
 /// This provider is a managed <see cref="EventSource"/>, so it surfaces on
 /// both EventPipe (<c>dotnet-trace</c>) and classic ETW (xperf / PerfView /
@@ -25,11 +26,17 @@ namespace Microsoft.UI.Reactor.Core.Diagnostics;
 ///
 /// Keywords (see <see cref="Keywords"/>) let consumers pick subsets without
 /// paying for the rest. Emit sites at hot paths (reconcile, render, state
-/// writes, MCP dispatch) call <see cref="EventSource.IsEnabled(EventLevel, EventKeywords)"/>
+/// writes) call <see cref="EventSource.IsEnabled(EventLevel, EventKeywords)"/>
 /// at the call site before computing payloads (timestamps, type names) so
 /// the disabled path avoids allocation and Stopwatch overhead. The
 /// <c>WriteEvent</c> overloads are additionally guarded inside this class
 /// for defense in depth.
+///
+/// As of .NET 10, a private ETW session (what a non-elevated <c>winapp perf</c> attaches with)
+/// never enables an EventSource, so this provider writes nothing there. Reactor's
+/// render-pass and component spans are also written through the raw
+/// <c>Microsoft-UI-Reactor-Perf</c> provider (<see cref="ReactorPerfTrace"/>),
+/// which such a session does record.
 /// </summary>
 [EventSource(Name = "Microsoft-UI-Reactor")]
 internal sealed class ReactorEventSource : EventSource
@@ -136,6 +143,9 @@ internal sealed class ReactorEventSource : EventSource
     }
 
     // ── MCP dispatch ─────────────────────────────────────────────────────
+    // Nothing emits these since the in-app MCP server was removed from
+    // Microsoft.UI.Reactor.Devtools. Event ids 7/8 and the Mcp keyword stay
+    // reserved so existing trace consumers and manifests keep their meaning.
 
     [Event(7, Level = EventLevel.Informational, Keywords = Keywords.Mcp,
         Task = Tasks.McpCall, Opcode = EventOpcode.Start,

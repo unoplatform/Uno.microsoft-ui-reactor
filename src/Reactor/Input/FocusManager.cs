@@ -21,9 +21,6 @@ public sealed class ElementRef
     [ThreadStatic]
     private static int s_dispatchDepth;
 
-#if !DEBUG
-    private static int s_loggedReentrancy;
-#endif
     private bool _dispatching;
 
     internal FrameworkElement? _current;
@@ -96,6 +93,7 @@ public sealed class ElementRef
         }
     }
 
+    [Conditional("DEBUG")]
     private void ReportReentrantDispatchSuppressed(FrameworkElement? value)
     {
         var expected = ExpectedType?.Name ?? nameof(FrameworkElement);
@@ -107,14 +105,7 @@ public sealed class ElementRef
             "CurrentChanged subscribers must not call SetCurrent on the same cell " +
             "or create synchronous reference-edge cycles.";
 
-#if DEBUG
         Debug.Fail(message);
-#else
-        if (global::System.Threading.Interlocked.Exchange(ref s_loggedReentrancy, 1) == 0)
-        {
-            Debug.WriteLine(message);
-        }
-#endif
     }
 }
 
@@ -269,8 +260,9 @@ public static class FocusManager
 
     /// <summary>
     /// Asynchronously focus the referenced element using WinUI's FocusManager.TryFocusAsync.
-    /// Prefer this when focus is requested from a non-UI thread or when the caller needs
-    /// confirmation that the focus change succeeded.
+    /// Use it when the caller needs confirmation that the focus change succeeded. Call it
+    /// on the target control's UI thread: it does not dispatch, so a background caller must
+    /// marshal to that thread first (for example through the control's DispatcherQueue).
     /// </summary>
     public static async global::System.Threading.Tasks.Task<bool> FocusAsync(ElementRef target, FocusState state = FocusState.Programmatic)
     {

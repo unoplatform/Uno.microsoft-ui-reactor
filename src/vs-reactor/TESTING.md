@@ -2,7 +2,7 @@
 
 > ⚠️ **Roughest experimental surface.** The VSIX is intentionally the least mature part of this repo right now. Passing this checklist means "acceptable for experimental feedback", not "stable daily-driver quality".
 
-**Must pass before every release.** Release engineers should check every item below on a release-candidate VSIX and attach the results to the release PR description.
+**Must pass before every release.** GitHub releases attach the VSIX that the OneBranch official pipeline builds and signs. Release engineers should check every item below on a release-candidate VSIX and attach the results to the release PR description.
 
 ## Setup
 
@@ -14,7 +14,7 @@
 
 2. Install the VSIX into the Experimental hive:
    - Open `src\vs-reactor\Reactor.VsExtension\bin\Debug\Reactor.VsExtension.vsix`.
-   - Choose **Visual Studio Community 2022 — Experimental Instance**.
+   - Choose **Visual Studio 2026 — Experimental Instance**.
    - Complete installation and restart the Experimental Instance if prompted.
 
 3. Launch the Experimental hive:
@@ -23,18 +23,41 @@
    devenv /RootSuffix Exp
    ```
 
+   A new hive first asks you to sign in. You can skip that. If it shows an account window that
+   closes Visual Studio when you dismiss it, start the normal Visual Studio once, then try again.
+
+4. If **View > Other Windows > Reactor Preview** is missing, or Visual Studio says the
+   `ReactorPackage` package did not load correctly (this happens after replacing an older version),
+   close the Experimental instance, update its configuration, then start it again:
+
+   ```powershell
+   devenv /RootSuffix Exp /updateconfiguration
+   ```
+
+   On Visual Studio 18.8 this can finish its work but never exit. See
+   [below](#devenv-updateconfiguration-hangs-on-visual-studio-188). After about two minutes, end that
+   `devenv` process and carry on.
+
+5. Items 6 and 7 need more than Minesweeper has. It has no ComboBox, and its other components take
+   props, so they can't render on their own. Temporarily add two small components without props, each
+   in its own file and one with a ComboBox. The solution has to be saved for the preview to start by itself.
+
 ## Checklist
 
+The times below are for a project that has already been built. The first start builds the project,
+and for an in-repo sample Reactor itself, so allow about two minutes (83 s at preview.19). The first
+hot reload and the first respawn in a session are slower too. Record the times you see.
+
 - [ ] 1. Launch Exp hive. Tool window opens. Placeholder visible.
-- [ ] 2. Open a Reactor sample project (`samples/apps/minesweeper`). Tool window auto-discovers it.
-- [ ] 3. Status reaches "Live" within 15s. Mouse click registers.
+- [ ] 2. Open a Reactor sample project (`samples/apps/minesweeper`) and one of its component files. Opening the tool window then starts the preview. If it was already open, choose **Preview Active File**.
+- [ ] 3. Status reaches "Live": within about two minutes the first time, then within 15s after **Stop Preview** and **Preview Active File**. Mouse click registers.
 - [ ] 4. Type into a TextBox. Backspace/arrow keys work.
 - [ ] 5. Tab traversal between focusable controls works.
 - [ ] 6. ComboBox opens a popup; the popup may extend outside the placeholder rect.
-- [ ] 7. Switch component via the dropdown. Auto-track active file follows.
-- [ ] 8. Edit a Render body, save → embedded UI refreshes in place (L1 hot reload).
-- [ ] 9. Edit a record/type shape, save → child respawns within ~10s, placeholder HWND survives (L2 respawn).
-- [ ] 10. Click ↻ → status returns to "Live" within ~10s.
+- [ ] 7. The dropdown shows the running component. Opening another component's file switches to it. Then pick a component in the dropdown: the preview switches, and stays on it when you open other files, after ↻ and after item 9's respawn. The dropdown must show the right name each time, not just the preview. Then restart the preview from the menu, open a new component file that doesn't compile, and pick its component: a message appears above the preview, the app stays usable, and the dropdown goes back to the running component. Fix the file, select ↻ and pick it again: it shows, and the message goes away.
+- [ ] 8. Edit a Render body, save → embedded UI refreshes in place (L1 hot reload). The first one can take over 15s.
+- [ ] 9. Change a type's shape (for example, add an interface to a component), save → child respawns within ~15s (the first one can take about 40s), placeholder HWND survives (L2 respawn).
+- [ ] 10. Click ↻ → status returns to "Live" within ~15s.
 - [ ] 11. Float the tool window. Drag across monitors at different DPIs. No blur, no input drop.
 - [ ] 12. Force-close VS (Task Manager). Within 1s, dotnet watch + child are gone (verify in Task Manager).
 - [ ] 13. UIA: open inspect.exe, walk to the tool window → the WinUI tree is visible. Narrator can hop between focusable elements.
@@ -131,8 +154,8 @@ from a hung `/updateconfiguration`, and killing it is safe.
 
 VS 2026 uses new SKU product IDs (`Microsoft.VisualStudio.Product.{Community,Pro,Enterprise}`)
 and `arm64` ProductArchitecture on Windows 11 ARM64. The Reactor Preview VSIX
-manifest declares both the legacy `Microsoft.VisualStudio.{Community,Pro,Enterprise}`
-IDs (for VS 2022) and the new `.Product.*` IDs (for VS 2026), and both `amd64`
+manifest declares both the `Microsoft.VisualStudio.{Community,Pro,Enterprise}`
+IDs and the `.Product.*` IDs, and both `amd64`
 and `arm64` architectures. If you see `NoApplicableSKUsException` on a fresh
 install, your VSIX is older than 0.1.2 — rebuild with `Build-Vsix.ps1`.
 

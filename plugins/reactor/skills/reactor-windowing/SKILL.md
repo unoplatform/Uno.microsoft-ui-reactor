@@ -1,6 +1,6 @@
 ---
 name: reactor-windowing
-description: "Reactor top-level windowing cookbook: WindowSpec, OpenWindow, draggable windows, borderless/tool windows, placement persistence, taskbar visibility, z-order, aspect ratio, SizeToContent, displays, taskbar integration, and owner-window file/folder pickers."
+description: "Reactor top-level windowing cookbook: WindowSpec, OpenWindow, draggable windows, borderless/tool windows, placement persistence, taskbar visibility, z-order, aspect ratio, SizeToContent, displays, taskbar integration, tray icons and menus, and owner-window file/folder pickers."
 when_to_invoke:
   - "open a window"
   - "secondary window"
@@ -13,6 +13,8 @@ when_to_invoke:
   - "borderless window"
   - "always on top"
   - "taskbar progress"
+  - "tray icon"
+  - "tray menu"
   - "file picker"
 ---
 
@@ -122,6 +124,7 @@ new WindowSpec
 Notes:
 
 - `Floating` stays above owners and sibling Reactor app windows.
+- Windows can decline `AlwaysOnTop` while another app owns the foreground. Reactor logs a warning and reapplies it the next time the app is activated.
 - `ToolWindow` hides from the taskbar by default unless `ShowInTaskbar` is explicit.
 - `WindowStyle.None` should normally set `IsMovableByBackground = true`.
 - `UseIsCovered()` is a z-order hint, not pixel-accurate occlusion.
@@ -191,6 +194,22 @@ Reach for the binary factories when the icon is an embedded resource, a
 download, or drawn at runtime: they avoid writing a temporary file. The bytes
 are copied at construction and held for the `WindowIcon`'s lifetime.
 
+### Tray menus
+
+`ReactorTrayIcon.ShowFlyout(MenuItems(...))` opens a native menu at the icon. Any other element opens
+in a fixed-size flyout window instead, so don't build a tray menu from buttons.
+
+```csharp
+// In a component, use UseTrayIcon(spec) and subscribe in UseEffect instead.
+var tray = ReactorApp.OpenTrayIcon(new TrayIconSpec(WindowIcon.FromPath("Assets/Tray.ico"), "My app"));
+tray.RightClick += (_, _) => tray.ShowFlyout(MenuItems(
+    MenuItem("Open", ShowMainWindow),
+    MenuSeparator(),
+    MenuItem("Quit", () => ReactorApp.Exit())));
+```
+
+Item callbacks run after the menu has closed. Pass `MenuItems(...)` directly, not through a component.
+
 ### Tall title bar
 
 ```csharp
@@ -228,7 +247,9 @@ need a content-extended window.
 
 ### Custom title-bar content and drag regions
 
-`TitleBar(...)` accepts custom `Content`. Interactive controls are excluded from
+`TitleBar(...)` accepts a leading `.LeftHeader(...)`, central `.Content(...)`,
+and trailing `.RightHeader(...)`, each hosting a Reactor element. Removing a slot
+with `with { LeftHeader = null }` also cleans up its subtree. Interactive controls are excluded from
 the drag region automatically (WinApp SDK ≥ 2.1.3). Override per element with
 `.IsDragRegion(false)` (force clickable) or `.IsDragRegion(true)` (force draggable),
 and add `.AutoRefreshDragRegions()` when the content changes across renders:
@@ -286,8 +307,9 @@ must be unique. Options also take `Title`, `SuggestedFolder`, `SuggestedStartFol
 
 ## Render errors
 
-Outside an `ErrorBoundary`, a render failure shows a built-in fallback with the
-full exception text. Replace it app-wide, per window, or per host; a host's own
+Outside an `ErrorBoundary`, a render failure shows a built-in fallback: the full
+exception text in a Debug build or under a debugger, a neutral "Something went wrong."
+in Release (`<ReactorRenderErrorDetails>` overrides; logged only if `ReactorApp.AppLogger` or a host logger is set). Replace it app-wide, per window, or per host; a host's own
 handler wins, and `null` on the window/host falls through to the app default:
 
 ```csharp

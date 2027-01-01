@@ -1,125 +1,184 @@
 # UseEffect
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect(System.Action,System.Object[])`
+Runs a side effect after render, once the whole render pass is applied to WinUI. The effect re-runs when any dependency changes. Pass no dependencies for "run once on mount" semantics.
 
-> **Learn more:** [Hooks](../../hooks.md), [Effects](../../effects.md)
+```csharp
+public void UseEffect(Action effect, params object[] dependencies)
+public void UseEffect(Func<Action> effectWithCleanup, params object[] dependencies)
+public void UseEffect<T1>(Action effect, T1 d1)
+public void UseEffect<T1>(Func<Action> effectWithCleanup, T1 d1)
+public void UseEffect<T1, T2>(Action effect, T1 d1, T2 d2)
+public void UseEffect<T1, T2>(Func<Action> effectWithCleanup, T1 d1, T2 d2)
+public void UseEffect<T1, T2, T3>(Action effect, T1 d1, T2 d2, T3 d3)
+public void UseEffect<T1, T2, T3>(Func<Action> effectWithCleanup, T1 d1, T2 d2, T3 d3)
+```
+
+Declared on [`RenderContext`](../components/RenderContext.md).
+
+**Learn more:** [Effects and Lifecycle](../../effects.md), [Effects Scheduling](../../effects-scheduling.md), [Hooks](../../hooks.md)
 
 ## Overloads
 
-- [`UseEffect(Action, object[])`](#useeffectaction-object)
-- [`UseEffect(Func<Action>, object[])`](#useeffectfuncaction-object)
-- [`UseEffect<T1>(Action, T1)`](#useeffectt1action-t1)
-- [`UseEffect<T1>(Func<Action>, T1)`](#useeffectt1funcaction-t1)
-- [`UseEffect<T1, T2>(Action, T1, T2)`](#useeffectt1-t2action-t1-t2)
-- [`UseEffect<T1, T2>(Func<Action>, T1, T2)`](#useeffectt1-t2funcaction-t1-t2)
-- [`UseEffect<T1, T2, T3>(Action, T1, T2, T3)`](#useeffectt1-t2-t3action-t1-t2-t3)
-- [`UseEffect<T1, T2, T3>(Func<Action>, T1, T2, T3)`](#useeffectt1-t2-t3funcaction-t1-t2-t3)
+| Overload | Description |
+| --- | --- |
+| [`UseEffect(Action, object[])`](#useeffectaction-object) | Runs a side effect after render, once the whole render pass is applied to WinUI. |
+| [`UseEffect(Func<Action>, object[])`](#useeffectfuncaction-object) | Like `UseEffect`, but the effect returns a cleanup action that runs before the next effect body, or on unmount. |
+| [`UseEffect<T1>(Action, T1)`](#useeffectt1action-t1) | Single-dependency `UseEffect` overload that avoids the `params object[]` allocation (and value-type boxing) on the deps-unchanged path. |
+| [`UseEffect<T1>(Func<Action>, T1)`](#useeffectt1funcaction-t1) | Single-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. |
+| [`UseEffect<T1, T2>(Action, T1, T2)`](#useeffectt1-t2action-t1-t2) | Two-dependency `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. |
+| [`UseEffect<T1, T2>(Func<Action>, T1, T2)`](#useeffectt1-t2funcaction-t1-t2) | Two-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. |
+| [`UseEffect<T1, T2, T3>(Action, T1, T2, T3)`](#useeffectt1-t2-t3action-t1-t2-t3) | Three-dependency `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. |
+| [`UseEffect<T1, T2, T3>(Func<Action>, T1, T2, T3)`](#useeffectt1-t2-t3funcaction-t1-t2-t3) | Three-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. |
 
-## `UseEffect(Action, object[])`
+### `UseEffect(Action, object[])`
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect(System.Action,System.Object[])`
+Runs a side effect after render, once the whole render pass is applied to WinUI. The effect re-runs when any dependency changes. Pass no dependencies for "run once on mount" semantics.
 
-### Summary
+```csharp
+public void UseEffect(Action effect, params object[] dependencies)
+```
 
-Runs a side effect after render. The effect re-runs when any dependency changes.
-Pass an empty array for "run once on mount" semantics.
-Returns a cleanup action that runs before the next effect or on unmount.
+**Parameters**
 
-## `UseEffect(Func<Action>, object[])`
+| Name | Type | Description |
+| --- | --- | --- |
+| `effect` | `Action` |  |
+| `dependencies` | `object[]` |  |
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect(System.Func{System.Action},System.Object[])`
+**Remarks**
 
-### Summary
+The effect sees the controls the pass just created or updated, attached to the window. Components run their effects in the order they rendered, a parent before its children, and the root component runs last. By then the component's children have rendered and mounted, so an effect can't prepare a value they read while rendering, and one that subscribes to a source should read it again in case a child changed it. A list row realized during layout runs its effects as soon as it is built, before WinUI attaches it.
 
-Like UseEffect but the effect returns a cleanup function.
+### `UseEffect(Func<Action>, object[])`
 
-## `UseEffect<T1>(Action, T1)`
+Like [`UseEffect`](#useeffectaction-object), but the effect returns a cleanup action that runs before the next effect body, or on unmount.
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``1(System.Action,``0)`
+```csharp
+public void UseEffect(Func<Action> effectWithCleanup, params object[] dependencies)
+```
 
-### Summary
+**Parameters**
 
-Single-dependency `UseEffect` overload that avoids the
-`params object[]` allocation (and value-type boxing) on the
-deps-unchanged path. Semantically identical to the params overload called
-with one dependency: the effect re-runs only when `d1`
-changes.
+| Name | Type | Description |
+| --- | --- | --- |
+| `effectWithCleanup` | `Func<Action>` |  |
+| `dependencies` | `object[]` |  |
 
-### Discussion
+### `UseEffect<T1>(Action, T1)`
 
-If `d1`'s compile-time type is an array of reference types
-(e.g. `string[]`), it is treated as a dependency <em>list</em> and compared
-element-wise — matching the `params object[]` overload — not as a single
-reference-compared value. A dependency whose static type is not an array is
-always compared as one value, even if its runtime value happens to be an array.
+Single-dependency `UseEffect` overload that avoids the `params object[]` allocation (and value-type boxing) on the deps-unchanged path. Semantically identical to the params overload called with one dependency: the effect re-runs only when `d1` changes.
 
-## `UseEffect<T1>(Func<Action>, T1)`
+```csharp
+public void UseEffect<T1>(Action effect, T1 d1)
+```
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``1(System.Func{System.Action},``0)`
+**Parameters**
 
-### Summary
+| Name | Type | Description |
+| --- | --- | --- |
+| `effect` | `Action` |  |
+| `d1` | `T1` |  |
 
-Single-dependency cleanup-flavor `UseEffect` overload that avoids the
-`params object[]` allocation on the deps-unchanged path. Semantically
-identical to the params overload called with one dependency.
+**Remarks**
 
-### Discussion
+If `d1`'s compile-time type is an array of reference types (e.g. `string[]`), it is treated as a dependency *list* and compared element-wise — matching the `params object[]` overload — not as a single reference-compared value. A dependency whose static type is not an array is always compared as one value, even if its runtime value happens to be an array.
 
-If `d1`'s compile-time type is an array of reference types
-(e.g. `string[]`), it is treated as a dependency <em>list</em> and compared
-element-wise — matching the `params object[]` overload — not as a single
-reference-compared value. A dependency whose static type is not an array is
-always compared as one value, even if its runtime value happens to be an array.
+### `UseEffect<T1>(Func<Action>, T1)`
 
-## `UseEffect<T1, T2>(Action, T1, T2)`
+Single-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. Semantically identical to the params overload called with one dependency.
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``2(System.Action,``0,``1)`
+```csharp
+public void UseEffect<T1>(Func<Action> effectWithCleanup, T1 d1)
+```
 
-### Summary
+**Parameters**
 
-Two-dependency `UseEffect` overload that avoids the
-`params object[]` allocation on the deps-unchanged path. Re-runs when
-either dependency changes.
+| Name | Type | Description |
+| --- | --- | --- |
+| `effectWithCleanup` | `Func<Action>` |  |
+| `d1` | `T1` |  |
 
-## `UseEffect<T1, T2>(Func<Action>, T1, T2)`
+**Remarks**
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``2(System.Func{System.Action},``0,``1)`
+If `d1`'s compile-time type is an array of reference types (e.g. `string[]`), it is treated as a dependency *list* and compared element-wise — matching the `params object[]` overload — not as a single reference-compared value. A dependency whose static type is not an array is always compared as one value, even if its runtime value happens to be an array.
 
-### Summary
+### `UseEffect<T1, T2>(Action, T1, T2)`
 
-Two-dependency cleanup-flavor `UseEffect` overload that avoids the
-`params object[]` allocation on the deps-unchanged path.
+Two-dependency `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. Re-runs when either dependency changes.
 
-## `UseEffect<T1, T2, T3>(Action, T1, T2, T3)`
+```csharp
+public void UseEffect<T1, T2>(Action effect, T1 d1, T2 d2)
+```
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``3(System.Action,``0,``1,``2)`
+**Parameters**
 
-### Summary
+| Name | Type | Description |
+| --- | --- | --- |
+| `effect` | `Action` |  |
+| `d1` | `T1` |  |
+| `d2` | `T2` |  |
 
-Three-dependency `UseEffect` overload that avoids the
-`params object[]` allocation on the deps-unchanged path. Re-runs when
-any dependency changes.
+### `UseEffect<T1, T2>(Func<Action>, T1, T2)`
 
-## `UseEffect<T1, T2, T3>(Func<Action>, T1, T2, T3)`
+Two-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path.
 
-`method`  
-_cref_: `M:Microsoft.UI.Reactor.Core.RenderContext.UseEffect``3(System.Func{System.Action},``0,``1,``2)`
+```csharp
+public void UseEffect<T1, T2>(Func<Action> effectWithCleanup, T1 d1, T2 d2)
+```
 
-### Summary
+**Parameters**
 
-Three-dependency cleanup-flavor `UseEffect` overload that avoids the
-`params object[]` allocation on the deps-unchanged path.
+| Name | Type | Description |
+| --- | --- | --- |
+| `effectWithCleanup` | `Func<Action>` |  |
+| `d1` | `T1` |  |
+| `d2` | `T2` |  |
 
-## Featured in
+### `UseEffect<T1, T2, T3>(Action, T1, T2, T3)`
 
-- [Effects](../../effects.md)
-- [Hooks](../../hooks.md)
+Three-dependency `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path. Re-runs when any dependency changes.
 
+```csharp
+public void UseEffect<T1, T2, T3>(Action effect, T1 d1, T2 d2, T3 d3)
+```
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `effect` | `Action` |  |
+| `d1` | `T1` |  |
+| `d2` | `T2` |  |
+| `d3` | `T3` |  |
+
+### `UseEffect<T1, T2, T3>(Func<Action>, T1, T2, T3)`
+
+Three-dependency cleanup-flavor `UseEffect` overload that avoids the `params object[]` allocation on the deps-unchanged path.
+
+```csharp
+public void UseEffect<T1, T2, T3>(Func<Action> effectWithCleanup, T1 d1, T2 d2, T3 d3)
+```
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `effectWithCleanup` | `Func<Action>` |  |
+| `d1` | `T1` |  |
+| `d2` | `T2` |  |
+| `d3` | `T3` |  |
+
+## Use from a class component
+
+Class components can call the same hook directly. These overloads forward to the ones above:
+
+```csharp
+protected void UseEffect(Action effect, params object[] dependencies)
+protected void UseEffect(Func<Action> effectWithCleanup, params object[] dependencies)
+protected void UseEffect<T1>(Action effect, T1 d1)
+protected void UseEffect<T1>(Func<Action> effectWithCleanup, T1 d1)
+protected void UseEffect<T1, T2>(Action effect, T1 d1, T2 d2)
+protected void UseEffect<T1, T2>(Func<Action> effectWithCleanup, T1 d1, T2 d2)
+protected void UseEffect<T1, T2, T3>(Action effect, T1 d1, T2 d2, T3 d3)
+protected void UseEffect<T1, T2, T3>(Func<Action> effectWithCleanup, T1 d1, T2 d2, T3 d3)
+```

@@ -14,13 +14,14 @@ tier: solid
 
 # Source Mapping
 
-"Source mapping" in Microsoft.UI.Reactor (Reactor) is the chain that ties a runtime artifact —
-an ETW event, a `--preview` overlay highlight, a thrown exception —
-back to the C# source that produced it. Two granularities ship today:
-*component* attribution, where every render emits an ETW event carrying
-the component's type name, and *per-element* attribution, where each DSL
-call site carries the file, line and column that produced it. This page covers
-both.
+"Source mapping" in Microsoft.UI.Reactor (Reactor) is the chain that ties a
+runtime artifact — an ETW event, a devtools overlay highlight, a thrown
+exception — back to the C# source that produced it.
+
+Two granularities ship today: *component* attribution, where every render
+emits an ETW event carrying the component's type name, and *per-element*
+attribution, where each DSL call site carries the file, line and column that
+produced it. This page covers both.
 
 > **Status.** Per-element source tagging ships as `Element.CallSite` plus
 > `Microsoft.UI.Reactor.Diagnostics.ReactorSourceMap`. There are two
@@ -30,8 +31,9 @@ both.
 > embeds source paths — see below), mirroring how WPF gates XAML source
 > info behind `XamlDebuggingInformation`. The **runtime** gate,
 > `ReactorSourceMap.Enabled`, decides whether those interceptors actually
-> stamp anything, and it defaults to **false even in Debug** — the
-> devtools verb turns it on, and a host can set it directly or start the
+> stamp anything, and it defaults to **false even in Debug** —
+> `winapp run . --devtools on` turns it on (it launches the app with
+> `REACTOR_SOURCEMAP=1`), and a host can set it directly or start the
 > process with `REACTOR_SOURCEMAP=1`. So a plain Debug build generates
 > interceptors but stamps no elements until something enables it. The
 > design reference is
@@ -75,6 +77,7 @@ components, which have no type of their own, report `FuncElement` and
 | `StateChange` | Hook kind + value type | ETW `State` keyword |
 | `RenderError` | Component name + exception type only (message redacted); emitted when a component's `Render()` or effect flush throws — on mount, update and at the host root — including errors an `ErrorBoundary` catches (named at the throw site, once) | ETW `Errors` keyword |
 | Per-element file:line:column | Element call site | `Element.CallSite` / `ReactorSourceMap.GetSource` (when source mapping is enabled at build time) |
+| Per-component file name:line:column | Component call site (file name only, never its directories) | `Microsoft-UI-Reactor-Perf` `ComponentRender` Start `callSiteFile` / `callSiteLine` / `callSiteColumn` (when source mapping is on; see the [perf trace events reference](https://github.com/microsoft/microsoft-ui-reactor/blob/main/docs/reference/perf-trace-events.md)) |
 
 The reconcile pass also emits a counter summary on stop:
 
@@ -139,17 +142,19 @@ gallery (1,660 call sites) that is about one second on an incremental rebuild.
 A Debug build that never turns the runtime flag on allocates nothing extra
 per render: the interceptor checks `ReactorSourceMap.Enabled` and returns the
 original element untouched, measured as byte-identical to a build with no
-generator at all on the M12 control-model benchmark. The devtools verb sets that flag for you; a host embedding
+generator at all on the M12 control-model benchmark. `winapp run . --devtools on` sets that flag for you; a host embedding
 its own inspector can set `ReactorSourceMap.Enabled` directly, and a process that
 never goes through the CLI (a benchmark host, a repro) can start with
 `REACTOR_SOURCEMAP=1` in the environment.
 
 One cost is *not* zero, and the benchmark above cannot see it. `CallSite` lives in
 the shared `ElementExtras` bucket, and as a nullable struct it is stored inline, so
-it makes that bucket 24 bytes wider — 152 B/instance, measured. Any element carrying
-a behavioral extra (attached properties, theme bindings, animations, resource
-overrides, context values) allocates that bucket anyway and pays the 24 bytes whether
-or not source mapping is on. Elements with no extras, which is the common leaf and
+it makes that bucket 24 bytes wider — 80 B/instance on x64, excluding the separate
+animation record shared by elements without animations. Theme bindings, animations,
+resource overrides and context values need that full bucket even when source mapping
+is off. An unstamped element with only attached properties (such as `.Grid(1, 2)`)
+uses a 32-byte holder instead. Reading `Attached` stays on that path; requesting
+`Extensions` materializes the full bucket. Elements with no extras, which is the common leaf and
 what M12 measures, allocate no bucket and pay nothing. The alternative — declaring
 `CallSite` inline on the record — measured +24 B on *every* element in every build,
 so this is the cheaper of the two.
@@ -164,7 +169,7 @@ already stores -> `Element.CallSite`. It returns `null` when the control
 was not produced by Reactor, when the assembly was built without source
 mapping, or when nothing stamped that element.
 
-A Native AOT app in diagnostics mode (`REACTOR_DIAGNOSTICS=1`) does not give an
+A [Native AOT](native-aot.md) app in diagnostics mode (`REACTOR_DIAGNOSTICS=1`) does not give an
 element a back-pointer just for its call site: no managed inspector can load into
 the process to read it, and it costs about 1 KB per control. `GetSource` then reads
 the location from the control's published `ReactorSource` value and returns the same
@@ -240,9 +245,11 @@ The annotated method has to be one the generator can emit a forwarding call to:
 
 An annotation that fails any of these is reported as **`REACTOR_SOURCEMAP_001`**
 (a warning) rather than silently doing nothing, and attribution falls back to the
-helper's own line — so a bad annotation is never worse than no annotation. The
+helper's own line — so a rejected annotation is never worse than no annotation. The
 usual `#pragma warning disable REACTOR_SOURCEMAP_001` suppresses it if you
-annotated a method deliberately knowing it cannot be honoured.
+annotated a method deliberately knowing it cannot be honoured. A helper with a type
+constraint can pass all of these and still have calls that get no location; see
+[Known limitations](#known-limitations).
 
 The attribute also works across assemblies: it is read from metadata, so a
 library can annotate its own forwarders and consumers get the benefit.
@@ -253,7 +260,7 @@ library can annotate its own forwarders and consumers get the benefit.
 `Element` declares `implicit operator Element(string)`, so `VStack("hi")` builds
 its child by calling `TextBlock` *inside Reactor's own assembly*. That call site
 cannot be intercepted — interceptors work on ordinary method calls, never on
-operators, and the operator body is already compiled into `Reactor.dll`.
+operators, and the operator body is already compiled into `Microsoft.UI.Reactor.dll`.
 
 Instead, the enclosing factory call stamps the converted argument as it passes
 it through, using **the argument expression's own line**:
@@ -337,6 +344,9 @@ small allocation per *component*, never per leaf, and nothing while the flag is 
   that takes one as an argument — `VStack(8, MyControl(...))`, or any value of the
   wrapper's element type such as a local, a field or a helper's result — as if the
   wrapper element were already an `Element`, so the container keeps its location too.
+  That includes the wrapper's generated fluent modifiers (`VStack(8, MyControl().Header("x"))`)
+  when nothing else of that name is in scope; with another method of that name in view the
+  container is left unstamped, since the generated one would win once it exists.
   Where a call's overload could change once the wrapper records are complete (for
   example `Show(card)` with both `Show(Element)` and `Show(MyControlElement)` overloads,
   or an overload taking an interface the record implements), the call is left unstamped
@@ -345,6 +355,37 @@ small allocation per *component*, never per leaf, and nothing while the flag is 
   wrapper generator only emits interceptors when `ReactorSourceMap` is true and the
   build lists `Microsoft.UI.Reactor.Generated` in `InterceptorsNamespaces`, which
   `Microsoft.UI.Reactor.targets` does for you.
+- **Some calls to a constrained `[ReactorSourceTransparent]` helper have no location.**
+  This needs both of these: the type argument is one generated code can't name (private,
+  file-local, or itself a type parameter), and the helper's signature uses the type parameter
+  in a way that depends on the constraint. Examples are `Row<T>(Box<T> box) where T : IRow`,
+  where `Box<T>` has the same constraint, and `Row<T>(T? value) where T : struct`. An
+  interceptor would have to repeat the constraint, and Hot Reload loses type constraints on
+  methods it adds ([dotnet/roslyn#73448](https://github.com/dotnet/roslyn/issues/73448)), so
+  the call is left alone and the element reports `null`. There is no
+  `REACTOR_SOURCEMAP_001` for this, because other calls to the same helper work. For a
+  private or file-local type, making it `internal` gives the element its location back.
+  Otherwise, removing the attribute makes it report the helper's own line. Calls
+  with such a type argument also have no location when any overload of the constrained
+  helper has a trimming annotation, such as `[RequiresUnreferencedCode]` or
+  `[DynamicallyAccessedMembers]`.
+- **`dotnet watch` can crash on an edit after an update that changed nothing.** In any build
+  that generates interceptors, adding an element, saving again without changes, and then
+  making another edit can end `dotnet watch` with a `NullReferenceException` in
+  `GetPreviousMethodHandle`. You don't always need the second save, because `dotnet watch`
+  sometimes sees one save as two. It's an SDK bug
+  ([dotnet/roslyn#79898](https://github.com/dotnet/roslyn/issues/79898)). SDK 10.0.405 and
+  11.0.101 have it. The fix is in daily builds of SDK 11.0.200, which isn't released yet.
+  Run `dotnet watch` again to recover. To avoid the crash, turn source mapping off for the run:
+
+  ```powershell
+  dotnet watch run --property ReactorSourceMap=false
+  ```
+
+  The Visual Studio and VS Code previews start `dotnet watch` themselves. For those, set
+  `<ReactorSourceMap>false</ReactorSourceMap>` in the project file. DevTools can't show C#
+  locations while source mapping is off, so remove it when you need them. A method or class
+  you add by hand while the app runs can still cause the crash.
 - **Unannotated entry points outside `Factories` are not stamped.** A few
   element-producing APIs live elsewhere — `PropertyGridDefaults`'s templates and
   `intl.RichMessage(...)` (`IntlAccessor`) are built-in examples. They build their
@@ -422,7 +463,10 @@ WinUI cannot show you: until the target mounts, the property itself
 purpose-named components — `<UserCard>`, `<RegisterForm>`,
 `<NotificationBadge>` — and the ETW events will identify them.
 Inline anonymous `Func`-component lambdas show up as
-`FuncElement` in traces, which is almost never what you want.
+`FuncElement` in the `Microsoft-UI-Reactor` EventSource's events, which
+is almost never what you want. (The `Microsoft-UI-Reactor-Perf` spans
+name them by their render function instead, `RenderEachTime in
+MainPage.Render`, but every lambda in one method still shares a name.)
 
 **`RenderError` redacts the message on purpose.** TASK-064 strips
 `ex.Message` from the ETW payload because exception messages can

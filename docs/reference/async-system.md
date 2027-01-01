@@ -20,7 +20,6 @@ the boxes record delta to current code so that a follow-up pass can close them.
 | `src/Reactor/Core/InfiniteResource.cs` | Pull-model paginated view + `LoadState` + `Page` |
 | `src/Reactor/Core/QueryCache.cs` | Process-wide ref-counted cache with TTL eviction |
 | `src/Reactor/Core/FocusRevalidationService.cs` | Window-activation invalidation sweep |
-| `src/Reactor/Core/ReactorFeatureFlags.cs` | Rollout flags (`FocusRevalidation`, `UseHookBasedPaging`) |
 | `src/Reactor/Hooks/UseResource.cs` | Single-value fetch hook, owns `ResourceHookState<T>` |
 | `src/Reactor/Hooks/UseInfiniteResource.cs` | Paginated hook, owns `InfiniteHookState<TItem, TCursor>` |
 | `src/Reactor/Hooks/UseMutation.cs` | Write hook with optimistic / invalidate / callbacks |
@@ -248,11 +247,13 @@ install one per tenant the same way.
    or null.
 5. `UseContext(AppContexts.FocusRevalidation)` — the service the hook will
    enroll its cache key with if `RefetchOnWindowFocus` is set.
-6. `UseEffect(() => () => state.Dispose())` — a one-shot cleanup registered at
-   mount. `UseEffect` with an implicit empty dep array runs once; its cleanup
-   fires when the component unmounts (`RenderContext.RunCleanups`).
+6. `UseRenderEffect(() => () => state.Dispose())` — a one-shot cleanup registered
+   at mount. It is `UseEffect` with one difference: it runs right after the
+   component renders instead of after the commit, so the state this render
+   subscribed is released even if an `ErrorBoundary` discards the render. The
+   cleanup fires when the component unmounts (`RenderContext.RunCleanups`).
 
-The five `Use*` calls before `UseEffect` means every `UseResource` consumes
+The five `Use*` calls before it mean every `UseResource` consumes
 six hook slots. As a consequence, **`UseResource` obeys the rules-of-hooks**:
 it must be called unconditionally, in the same order, every render.
 
@@ -874,10 +875,10 @@ could be replaced with a running counter, but that's premature today.
 1. `UseRef<PendingScope?>` — the per-instance scope. Never shared, so
    disposing a `Pending` cleans up its own scope.
 2. `UseReducer(0, threadSafe: true)` — rerender tick.
-3. `UseEffect` to subscribe/unsubscribe `scope.Changed`. Re-arms the handler
-   on every render so a stale handler from a previous mount can't fire.
+3. `UseRenderEffect` to subscribe/unsubscribe `scope.Changed`, right after this
+   render and before the children mount, so their `Register` calls are heard.
 4. Emits a 1×1 `Grid` with both child and fallback mounted, with
-   `Visible(!showFallback)` / `Visible(showFallback)` on the two branches,
+   `IsVisible(!showFallback)` / `IsVisible(showFallback)` on the two branches,
    and `.Provide(AppContexts.PendingScope, scope)` to expose the scope to the
    subtree.
 
@@ -946,11 +947,10 @@ with its *nearest* ancestor `PendingComponent`, not every ancestor.
 
 ## 8. `FocusRevalidationService`
 
-`FocusRevalidationService.cs:23-121`. Off by default
-(`ReactorFeatureFlags.FocusRevalidation = false` — `ReactorFeatureFlags.cs:40`).
-When enabled and opted into per-hook via `ResourceOptions.RefetchOnWindowFocus
-= true`, the service tracks the set of cache keys under observation and
-invalidates the ones past their `StaleTime` on window-activation events.
+`FocusRevalidationService.cs`. Opt-in per hook through
+`ResourceOptions.RefetchOnWindowFocus = true` (default `false`). The service
+tracks the set of cache keys under observation and invalidates the ones past
+their `StaleTime` when a window is activated.
 
 **Invariants:**
 
@@ -968,10 +968,24 @@ invalidates the ones past their `StaleTime` on window-activation events.
   metadata peek that reads the entry's age without knowing `T`. This lets the
   service stay generic-free.
 
-The actual OS event plumbing (`CoreWindow.Activated`, `CoreApplication.Resuming`)
-is not in this phase-1 branch; it's wired in phase 4 per the spec. The service
-exists standalone so hooks can enroll against the right contract today, and
-the plumbing switches on later.
+**Activation plumbing.** Every `ReactorHost` subscribes to its window's
+`Window.Activated` and calls `OnWindowActivated` on the default service
+(`AppContexts.FocusRevalidation.DefaultValue`), which runs `RevalidateNow` for
+any state other than `Deactivated`. The host unsubscribes on `Dispose`. All
+hosts share that one service and its throttle, so activating any host's window
+sweeps every enrolled resource. A `ReactorHostControl` embedded in a XAML app
+owns no window and doesn't subscribe, so such an app forwards its own window's
+`Activated` event to `OnWindowActivated`. The default service is bound to the
+default `QueryCache`, so a key enrolled by a hook on a custom cache is never
+found stale; that subtree needs its own service built with its cache. A service
+an app provides itself through `AppContexts.FocusRevalidation` is never swept
+by a host, which is how an app sweeps on its own schedule (it has to provide it
+at the root of every host). App resume (`CoreApplication.Resuming`) isn't
+reachable from a Windows App SDK desktop host and isn't hooked.
+
+Until #1819 the host's handler also required the process-wide
+`ReactorFeatureFlags.FocusRevalidation`, which nothing set, so
+`RefetchOnWindowFocus` alone did nothing. The flag is gone.
 
 ---
 
@@ -987,7 +1001,7 @@ Every mutable type the async system owns is protected by an internal
 | `MutationHookState._lock` | `Lock` | `RunAsync` is intentionally callable from any thread; the lock protects `_pendingCount` / `_lastResult` / `_error` against the cross-thread caller. |
 | `InfiniteResource._lock` | `Lock` | Documented thread-safe contract; `UseInfiniteResourceThreadingTests` drive `ItemAt` / `EnsureRange` from background threads to verify it. Production callers (virtualized list controls during layout) are UI-thread-affined, but the contract is the broader one. |
 | `PendingScope._lock` | `Lock` | All production callers are UI-thread-affined, but the no-dispatcher edge (headless host, certain test paths) can fire `SetLoading` from a Task completion thread. The lock keeps that path safe in Release as well as DEBUG. |
-| `FocusRevalidationService._lock` | `Lock` | Same shape as `PendingScope`. WinUI's activation/resume callbacks fire on the UI thread, but the lock keeps misuse from corrupting the enrolled set. |
+| `FocusRevalidationService._lock` | `Lock` | Same shape as `PendingScope`. WinUI's activation callbacks fire on the UI thread, but the lock keeps misuse from corrupting the enrolled set. |
 | `UseResource` / `UseInfiniteResource` / `UseMutation` rerender reducer | `threadSafe: true` | The hook continuation `Apply` runs on the dispatcher thread in production, but the test-suite `InlineDispatcher` runs `Apply` on whatever thread completed the underlying `Task`. The `threadSafe` reducer is what makes those test paths safe. |
 | `Pending`'s rerender reducer | `threadSafe: true` | `PendingScope.Changed` *should* fire on the UI thread, but the no-dispatcher edge can land it on a thread-pool thread; the `threadSafe` reducer is the rerender-path safety net. |
 
@@ -1008,8 +1022,8 @@ reasoning, captured here so the same proposal doesn't get re-litigated:
 
 - **No measurable benefit.** Both locks are uncontested and off the hot
   path. `PendingScope` is touched once per hook lifecycle event; the
-  `FocusRevalidationService` lives behind a feature flag that is off by
-  default. Removing them is not a perf win.
+  `FocusRevalidationService` lock is taken once per enrollment change and
+  once per activation sweep. Removing them is not a perf win.
 - **Net correctness regression in Release builds.** A
   `[Conditional("DEBUG")]` `AssertOwnerThread()` is compiled away in Release.
   The lock guaranteed serialization unconditionally; the assertion does not.
@@ -1178,7 +1192,7 @@ To tie everything together, trace one interaction from the spec's §6.3 example
 1. Render #1 on UI thread:
    a. UserProfile.Render() runs; calls ctx.UseResource(fetcher, [userId]).
    b. UseResourceCore allocates hookId (GUID), creates ResourceHookState,
-      registers UseEffect cleanup, captures DispatcherQueue for current thread.
+      registers the dispose cleanup, captures DispatcherQueue for current thread.
    c. TransitionToKey: newKey = "a1b2.../hash(userId)". No prior key.
       Cache.Subscribe(newKey) → SubscriberCount = 1, Slot created.
       PendingScope (if any) gets Register(state, isLoading: true).
@@ -1220,7 +1234,7 @@ To tie everything together, trace one interaction from the spec's §6.3 example
 
 5. Later, user navigates away:
    a. Reconciler calls RunCleanups on UserProfile's RenderContext.
-   b. UseEffect cleanup fires: state.Dispose().
+   b. The dispose cleanup fires: state.Dispose().
    c. Dispose: IsDisposed = true; unsubscribe cache EntryChanged;
       Cts.Cancel(); Cts.Dispose(); Cache.Unsubscribe(key) → SubscriberCount
       = 0 → ZeroSubscribersAt = now. PendingScope.Unregister(state).
@@ -1256,14 +1270,6 @@ hardening.
 
 ## 12. Quick reference
 
-### Feature flags (`ReactorFeatureFlags.cs`)
-
-- `UseHookBasedPaging` (default `false`) — DataGrid reads paged data through
-  `UseInfiniteResource` rather than the legacy `DataPageCache`. Flips on in
-  phase 3.
-- `FocusRevalidation` (default `false`) — enable window-activation sweep.
-  Per-hook opt-in via `ResourceOptions.RefetchOnWindowFocus`.
-
 ### Defaults matrix
 
 | Knob | Default | Source |
@@ -1276,7 +1282,7 @@ hardening.
 | `InfiniteResourceOptions.PageSize` | 50 | `InfiniteResource.cs:42` |
 | `InfiniteResourceOptions.MaxLoadedPages` | `null` (unbounded) | `InfiniteResource.cs:43` |
 | `QueryCache.EvictionPollInterval` | 1 s | `QueryCache.cs:52` |
-| `FocusRevalidationService.ThrottleWindow` | 30 s | `FocusRevalidationService.cs:33` |
+| `FocusRevalidationService.ThrottleWindow` | 30 s | `FocusRevalidationService.cs:40` |
 | Retry backoff | `100 * 2^attempt` ms | `UseResource.cs:310` |
 
 ### Public API shapes

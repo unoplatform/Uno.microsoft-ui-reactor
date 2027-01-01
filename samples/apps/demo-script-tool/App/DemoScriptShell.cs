@@ -38,11 +38,8 @@ public sealed class DemoScriptShell : Component
 
     public DemoScriptShell()
     {
-        // Copilot SDK rides the user's logged-in Copilot subscription; the
-        // earlier raw-HTTP GithubModelsClient kept tripping github.com's anti-
-        // scraping 429 when the Authorization header alone wasn't enough to
-        // attribute the traffic. The SDK proxies through the bundled Copilot
-        // CLI which sends the proper UA + session metadata.
+        // Copilot SDK rides the user's logged-in Copilot subscription through
+        // the bundled Copilot CLI.
         _client = new CopilotSdkClient();
         _pipeline = new GenerationPipeline(_client, _runner, _writer, _auth, _status);
     }
@@ -569,7 +566,10 @@ public sealed class DemoScriptShell : Component
                 .Set("ButtonForegroundPressed", new ThemeRef("TextOnAccentFillColorSecondaryBrush"))
                 .Set("ButtonForegroundDisabled", new ThemeRef("TextOnAccentFillColorDisabledBrush")));
 
-        var devMenu = DevtoolsMenu(() => new Microsoft.UI.Reactor.Core.MenuFlyoutItemBase[]
+        // Debug builds only (it used to be the in-app devtools menu, which only showed in devtools sessions).
+        Microsoft.UI.Reactor.Core.Element? devMenu = null;
+#if DEBUG
+        devMenu = DropDownButton("Dev", MenuItems(new Microsoft.UI.Reactor.Core.MenuFlyoutItemBase[]
         {
             MenuItem("Reveal demo-script.md…",
                 () =>
@@ -608,7 +608,8 @@ public sealed class DemoScriptShell : Component
                 })),
             MenuItem("Force banner: dummy auth error",
                 () => _status.SetBanner("Dummy auth banner — testing recovery UX. Click Open Folder to clear.")),
-        });
+        }));
+#endif
 
         var headerActions = HStack(8,
             Button(openCmd),

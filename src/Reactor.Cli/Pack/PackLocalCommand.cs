@@ -81,8 +81,9 @@ public static class PackLocalCommand
 
         // 3. Devtools host — Microsoft.UI.Reactor.Devtools.<version>.nupkg.
         // Referenced by the scaffolded `dotnet new reactorapp` csproj in a Debug-only
-        // ItemGroup so the devtools menu (and the Reactor VS embedded-preview extension)
-        // works against this feed without falling through to NuGet.org.
+        // ItemGroup (deprecated; its preview host serves the VS Code live preview and the
+        // Reactor VS embedded-preview extension), so the template restores against this
+        // feed without falling through to NuGet.org.
         Console.WriteLine($"Packing Microsoft.UI.Reactor.Devtools {version} → {feed}");
         rc = RunPack(repoRoot, Path.Combine("src", "Reactor.Devtools", "Reactor.Devtools.csproj"), configuration, version, feed, arch);
         if (rc != 0)
@@ -120,7 +121,7 @@ public static class PackLocalCommand
         // even after the source nupkg's bytes change — same version string = no
         // refresh. For local-iteration `0.0.0-local` workflows this is the
         // single most common "I packed a fix but the consumer still sees the
-        // old behavior" footgun: a stale Reactor.dll missing newly-added APIs
+        // old behavior" footgun: a stale Microsoft.UI.Reactor.dll missing newly-added APIs
         // produces a MissingMethodException at runtime instead of a build error.
         // Clearing the extracted directories here forces the next restore to
         // re-extract from the freshly-packed feed.
